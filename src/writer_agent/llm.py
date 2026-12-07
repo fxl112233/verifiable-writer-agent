@@ -15,6 +15,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+import httpx
 from openai import AsyncOpenAI
 from pydantic import BaseModel, ValidationError
 
@@ -67,24 +68,28 @@ class LLMGateway:
                 mock_context=mock_context or {},
             )
 
-        client = AsyncOpenAI(
-            api_key=route.api_key,
-            base_url=route.base_url,
-            timeout=90.0,
-        )
-        kwargs: dict[str, Any] = {
-            "model": route.model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            "temperature": route.temperature,
-            "max_tokens": route.max_tokens,
-        }
-        if json_mode:
-            kwargs["response_format"] = {"type": "json_object"}
+        is_local = any(h in route.base_url for h in ("127.0.0.1", "localhost"))
+        async with httpx.AsyncClient(trust_env=not is_local, timeout=120.0) as http_client:
+            client = AsyncOpenAI(
+                api_key=route.api_key,
+                base_url=route.base_url,
+                timeout=120.0,
+                max_retries=3,
+                http_client=http_client,
+            )
+            kwargs: dict[str, Any] = {
+                "model": route.model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "temperature": route.temperature,
+                "max_tokens": route.max_tokens,
+            }
+            if json_mode:
+                kwargs["response_format"] = {"type": "json_object"}
 
-        resp = await client.chat.completions.create(**kwargs)
+            resp = await client.chat.completions.create(**kwargs)
         content = (resp.choices[0].message.content or "").strip()
         usage = resp.usage
         prompt_tok = int(getattr(usage, "prompt_tokens", 0) or _approx_tokens(system_prompt + user_prompt))

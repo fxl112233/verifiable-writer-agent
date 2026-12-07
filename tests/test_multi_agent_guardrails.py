@@ -299,3 +299,22 @@ async def test_partial_section_failure_isolation_and_deterministic_fan_in(tmp_pa
     # Deterministic ordering: sorted by (section_id, chunk_id)
     pairs = [(e["section_id"], e["chunk_id"]) for e in res["evidence"]]
     assert pairs == sorted(pairs)
+
+
+def test_review_report_coerces_rich_dict_items_from_reasoning_models():
+    from writer_agent.agents.schemas import ReviewReport
+
+    report = ReviewReport.model_validate(
+        {
+            "passed": False,
+            "score": 68.0,
+            "redline_violations": ["100%零宕机"],
+            "unsupported_claims": [{"claim": "夸大表述", "reason": "无证据支持"}],
+            "revision_instructions": [{"priority": "high", "instruction": "删除绝对化用语"}],
+            "missing_evidence_queries": [{"query": "SLA 赔偿条款"}],
+        }
+    )
+    assert report.redline_violations[0]["matched_text"] == "100%零宕机"
+    assert "夸大表述" in report.unsupported_claims[0]
+    assert "删除绝对化用语" in report.revision_instructions[0]
+    assert report.missing_evidence_queries == ["SLA 赔偿条款"]

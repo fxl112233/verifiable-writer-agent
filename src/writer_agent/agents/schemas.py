@@ -5,7 +5,7 @@ from __future__ import annotations
 import operator
 from typing import Annotated, Any, TypedDict
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 AGENT_TOOL_POLICY: dict[str, tuple[str, ...]] = {
@@ -42,6 +42,35 @@ class EvidenceItem(BaseModel):
     near_miss_warnings: list[str] = Field(default_factory=list)
 
 
+def _coerce_str_list(value: Any) -> list[str]:
+    """Normalize LLM list items whether emitted as plain strings or rich dicts."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value.strip()] if value.strip() else []
+    if not isinstance(value, list):
+        return [str(value)]
+    out: list[str] = []
+    for item in value:
+        if isinstance(item, str):
+            txt = item.strip()
+            if txt:
+                out.append(txt)
+        elif isinstance(item, dict):
+            parts = []
+            for key in ("priority", "section", "claim", "issue", "instruction", "action", "reason", "query", "text", "detail"):
+                val = item.get(key)
+                if val:
+                    parts.append(str(val).strip())
+            if parts:
+                out.append(" | ".join(parts))
+            else:
+                out.append(" ".join(f"{k}: {v}" for k, v in item.items() if v))
+        elif item is not None:
+            out.append(str(item))
+    return out
+
+
 class ReviewReport(BaseModel):
     passed: bool
     score: float
@@ -52,6 +81,26 @@ class ReviewReport(BaseModel):
     summary: str = ""
     missing_evidence_queries: list[str] = Field(default_factory=list)
     termination_reason: str = ""
+
+    @field_validator("unsupported_claims", "revision_instructions", "missing_evidence_queries", mode="before")
+    @classmethod
+    def _normalize_string_lists(cls, v: Any) -> list[str]:
+        return _coerce_str_list(v)
+
+    @field_validator("redline_violations", mode="before")
+    @classmethod
+    def _normalize_redlines(cls, v: Any) -> list[dict[str, Any]]:
+        if not v:
+            return []
+        if isinstance(v, list):
+            out = []
+            for item in v:
+                if isinstance(item, dict):
+                    out.append(item)
+                elif isinstance(item, str) and item.strip():
+                    out.append({"matched_text": item.strip(), "reason": "LLM redline finding"})
+            return out
+        return []
 
 
 class SectionResearchInput(TypedDict):
