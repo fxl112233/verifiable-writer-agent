@@ -48,8 +48,9 @@ flowchart TD
 ## 3. 核心工程特性
 
 - **LangGraph 状态机与真正可恢复的 HITL**：使用 `StateGraph` + `AsyncSqliteSaver` 持久化断点，在 `human_review_outline` 节点通过 `interrupt()` 暂停执行；用户在 Web Studio 编辑大纲或补充要求后，经 `Command(resume=...)` 无缝恢复并行取证。
-- **`Send()` 动态并行取证与 MCP Retrieval Guard**：
-  - 独立 `MCPServer`（兼容 MCP 2.x / 1.x）暴露 `get_brand_boundaries`、`list_wiki_pages`、`read_wiki_page`、`search_brand_facts`；
+- **`Send()` 动态并行取证与可插拔只读 MCP 适配器（`KB_BACKEND = local | remote_mcp`）**：
+  - 本地模式：内置独立 `MCPServer`（兼容 MCP 2.x / 1.x）暴露 `get_brand_boundaries`、`list_wiki_pages`、`read_wiki_page`、`search_brand_facts`；
+  - 远程模式：内置 Streamable HTTP JSON-RPC 2.0 适配器（[remote_client.py](src/writer_agent/mcp_kb/remote_client.py)），支持自动识别 `standard` 与 `doc2geo` 双协议、自动维护 `Mcp-Session-Id`，并在网络层前**硬编码阻断所有写/删工具**；
   - **服务端强制作用域绑定（Anti-Override Scope Guard）**：模型试图通过参数改写 `brand_code` 跨品牌查询时直接抛 `PermissionError` 拦截；
   - **精确编号防误引（Retrieval Guard）**：识别证书/SKU/SLA 编号（如 `ISO-27001-NC-2026`、`SOC2-T2-2026-8841`、`SLA-99.95%`、`SC10631011500921`），对精确命中加权、对同前缀近邻编号输出诊断告警。
 - **生产级多 Agent 护栏（6 大经典坑全拦截）**：
@@ -105,11 +106,11 @@ python -m writer_agent.mcp_kb.server --tenant demo_tenant --brand nebula_cloud
 
 ## 5. 测试与 A/B Eval 评测结果
 
-### 运行全量自动化测试（19/19）
+### 运行全量自动化测试（24/24）
 ```bash
 pytest -v
 ```
-覆盖：精确编号防误引、跨品牌越权拦截、MCP 工具注册、按角色工具 RBAC、停滞熔断、预算熔断、双轨 `gap_researcher` 补查、并行局部故障隔离与确定性合并、结构化输出重试、全链路 `agent_traces`、分层双时态记忆（Core/Archival 相关性召回 + `valid_from/valid_until` + `NOOP` + 软删墓碑键释放）、`Decimal` 价格版本快照、LangGraph HITL 断点恢复与 FastAPI SSE 全链路。
+覆盖：精确编号防误引、跨品牌越权拦截、MCP 2.x 工具注册、可插拔只读 Remote MCP 适配器（离线 `MockTransport` 双协议与写工具阻断）、按角色工具 RBAC、停滞熔断、预算熔断、双轨 `gap_researcher` 补查、并行局部故障隔离与确定性合并、结构化输出重试与富对象归一化、全链路 `agent_traces`、分层双时态记忆（Core/Archival 相关性召回 + `valid_from/valid_until` + `NOOP` + 软删墓碑键释放）、`Decimal` 价格版本快照、LangGraph HITL 断点恢复与 FastAPI SSE 全链路。
 
 ### 运行 12 项 v1 vs v2 A/B 基准评测
 ```bash
