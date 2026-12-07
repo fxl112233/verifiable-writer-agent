@@ -99,7 +99,7 @@ def build_writer_graph(
         system_prompt = (
             "你是资深企业内容架构师（Planner Agent）。\n"
             "请根据品牌边界、Wiki 目录、用户长期记忆和本轮写作要求，输出严格 JSON 格式的写作大纲。\n"
-            "每个 section 必须包含 id, heading, objective, research_query, wiki_slug（可选）。\n"
+            "请严格控制在 3~4 个核心章节（不超过 4 个 section），每个 section 包含 id, heading, objective, research_query, wiki_slug（可选）。\n"
             "注意：严禁在大纲中承诺品牌红线禁止的表述。"
         )
         user_prompt = (
@@ -159,7 +159,7 @@ def build_writer_graph(
         return {"human_notes": ""}
 
     def fan_out_research(state: WriterGraphState) -> list[Send]:
-        sections = state.get("outline", {}).get("sections", [])
+        sections = state.get("outline", {}).get("sections", [])[:5]
         if not sections:
             sections = [
                 {
@@ -233,20 +233,28 @@ def build_writer_graph(
         return {"raw_evidence": collected, "retrieval_diagnostics": diags, "research_errors": errors}
 
     async def synthesize_evidence(state: WriterGraphState) -> dict[str, Any]:
-        """Deduplicate parallel research results and assign deterministic E1..En citation IDs."""
+        """Deduplicate parallel research results with bounded context budget and deterministic E1..En IDs."""
         seen: set[str] = set()
         deduped: list[dict[str, Any]] = []
+        max_chunks = 12
+        max_chunk_chars = 1200
         for item in sorted(state.get("raw_evidence", []), key=lambda item: (item.get("section_id", ""), item.get("chunk_id", ""))):
             cid = item["chunk_id"]
             if cid in seen:
                 continue
             seen.add(cid)
+            bounded_item = dict(item)
+            content = str(bounded_item.get("content", ""))
+            if len(content) > max_chunk_chars:
+                bounded_item["content"] = content[:max_chunk_chars] + "…(已截断)"
             deduped.append(
                 {
                     "evidence_id": f"E{len(deduped) + 1}",
-                    **item,
+                    **bounded_item,
                 }
             )
+            if len(deduped) >= max_chunks:
+                break
         return {"evidence": deduped}
 
     async def writer(state: WriterGraphState) -> dict[str, Any]:

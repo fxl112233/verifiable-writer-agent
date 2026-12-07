@@ -69,12 +69,15 @@ class LLMGateway:
             )
 
         is_local = any(h in route.base_url for h in ("127.0.0.1", "localhost"))
-        async with httpx.AsyncClient(trust_env=not is_local, timeout=120.0) as http_client:
+        async with httpx.AsyncClient(
+            trust_env=not is_local,
+            timeout=httpx.Timeout(240.0, connect=10.0),
+        ) as http_client:
             client = AsyncOpenAI(
                 api_key=route.api_key,
                 base_url=route.base_url,
-                timeout=120.0,
-                max_retries=3,
+                timeout=240.0,
+                max_retries=2,
                 http_client=http_client,
             )
             kwargs: dict[str, Any] = {
