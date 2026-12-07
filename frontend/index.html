@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Verifiable Writer Agent Studio — LangGraph + MCP</title>
+  <link rel="stylesheet" href="/assets/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand-title">
+      <span class="logo-dot"></span>
+      <h1>Verifiable Writer Agent Studio</h1>
+      <span class="badge badge-indigo">LangGraph + MCP + Semantic Memory</span>
+    </div>
+    <div class="topbar-meta">
+      <span id="providerBadge" class="badge badge-muted">Provider: loading...</span>
+      <button id="btnRunEvalQuick" class="btn btn-ghost">⚡ 查看 v1 vs v2 评测</button>
+    </div>
+  </header>
+
+  <main class="studio-grid">
+    <!-- Left Rail: Brand, Mode, Quick Prompts, Tasks -->
+    <aside class="panel left-panel">
+      <section class="card">
+        <div class="card-head">
+          <h2>1. 租户与品牌作用域</h2>
+          <span class="mini-tag">Scope Guard</span>
+        </div>
+        <label class="field-label" for="brandSelect">绑定品牌知识库</label>
+        <select id="brandSelect" class="select"></select>
+        <div id="brandSummary" class="brand-summary"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>2. 执行引擎配置</h2>
+        </div>
+        <div class="mode-switch">
+          <label class="radio-pill">
+            <input type="radio" name="mode" value="v2" checked />
+            <span>v2 LangGraph 多 Agent</span>
+          </label>
+          <label class="radio-pill">
+            <input type="radio" name="mode" value="v1" />
+            <span>v1 单 Agent 基线</span>
+          </label>
+        </div>
+        <label class="checkbox-row">
+          <input type="checkbox" id="hitlToggle" checked />
+          <span>启用大纲人工确认（HITL Interrupt）</span>
+        </label>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>3. 一键演示场景</h2>
+        </div>
+        <div id="presetPrompts" class="preset-list"></div>
+      </section>
+
+      <section class="card flex-grow">
+        <div class="card-head">
+          <h2>最近任务</h2>
+          <button id="btnRefreshTasks" class="btn-icon" title="刷新">↻</button>
+        </div>
+        <div id="taskList" class="task-list"></div>
+      </section>
+    </aside>
+
+    <!-- Center Stage: Pipeline Graph, HITL Editor, Draft Output, Composer -->
+    <section class="panel center-panel">
+      <div class="pipeline-bar" id="pipelineBar">
+        <div class="step-node" data-node="load_context">1. 预热 &amp; 记忆召回</div>
+        <div class="step-arrow">→</div>
+        <div class="step-node" data-node="planner">2. Planner 大纲</div>
+        <div class="step-arrow">→</div>
+        <div class="step-node" data-node="human_review_outline">3. HITL 确认</div>
+        <div class="step-arrow">→</div>
+        <div class="step-node" data-node="section_researcher">4. MCP 并行取证</div>
+        <div class="step-arrow">→</div>
+        <div class="step-node" data-node="writer">5. Writer 成稿</div>
+        <div class="step-arrow">→</div>
+        <div class="step-node" data-node="fact_checker">6. Fact-Checker 审校</div>
+        <div class="step-arrow">→</div>
+        <div class="step-node" data-node="finalize">7. 落稿 &amp; 记忆沉淀</div>
+      </div>
+
+      <!-- HITL Outline Approval Card (hidden unless awaiting_approval) -->
+      <div id="hitlCard" class="hitl-card hidden">
+        <div class="hitl-head">
+          <div>
+            <span class="badge badge-warn">⏸️ LangGraph Checkpoint Paused (HITL)</span>
+            <h3>请确认或调整写作大纲，批准后自动并行调 MCP 取证</h3>
+          </div>
+          <button id="btnApproveOutline" class="btn btn-primary">✅ 批准大纲并继续</button>
+        </div>
+        <label class="field-label">文章标题</label>
+        <input id="hitlTitle" class="input" type="text" />
+        <label class="field-label">分节大纲与检索查询（可直接修改）</label>
+        <div id="hitlSections" class="hitl-sections"></div>
+        <label class="field-label">补充指令（将同步触发语义长期记忆分析，例：“以后不要对比表，改成要点清单”）</label>
+        <input id="hitlNotes" class="input" type="text" placeholder="可选：输入补充要求或长期写作偏好..." />
+      </div>
+
+      <!-- Draft Output Stage -->
+      <div class="draft-stage">
+        <div class="draft-toolbar">
+          <div class="draft-title-wrap">
+            <h2 id="draftHeading">工作台就绪</h2>
+            <span id="reviewBadge" class="badge badge-muted">等待生成</span>
+          </div>
+          <div class="draft-actions">
+            <span id="charCountBadge" class="mini-stat">0 字</span>
+            <button id="btnCopyDraft" class="btn btn-ghost" disabled>复制 Markdown</button>
+          </div>
+        </div>
+        <div id="eventLog" class="event-strip">选择左侧演示场景或在下方输入需求开始运行 LangGraph 流水线。</div>
+        <article id="draftViewer" class="draft-viewer">
+          <div class="empty-state">
+            <h3>Verifiable Multi-Agent Content Studio</h3>
+            <p>支持 <strong>LangGraph StateGraph + HITL 断点恢复 + Send 并行 MCP 检索 + 独立 Fact-Checker 审校闭环 + 语义冲突覆盖记忆</strong>。</p>
+            <p>推荐先点击左侧的 <strong>🔴 红线诱饵场景</strong>，直观观察首稿触发红线后如何被 Fact-Checker 拦截并自动定点修正！</p>
+          </div>
+        </article>
+      </div>
+
+      <!-- Bottom Composer -->
+      <form id="composerForm" class="composer">
+        <textarea
+          id="promptInput"
+          rows="2"
+          placeholder="输入写作需求（例：写一篇星云智算企业算力选型指南，包含机型对比、ISO-27001-NC-2026 认证和客户案例）..."
+        ></textarea>
+        <button id="btnSubmit" type="submit" class="btn btn-primary">▶ 启动生文</button>
+      </form>
+    </section>
+
+    <!-- Right Inspector: Review & Evidence / Memory / Usage / Eval -->
+    <aside class="panel right-panel">
+      <nav class="tabs">
+        <button class="tab active" data-tab="review">🔍 审校与证据</button>
+        <button class="tab" data-tab="memory">🧠 长期记忆</button>
+        <button class="tab" data-tab="usage">💰 节点账单</button>
+        <button class="tab" data-tab="eval">📊 Eval 评测</button>
+      </nav>
+
+      <div id="tab-review" class="tab-pane active">
+        <div id="reviewSummaryBox" class="inspector-box">
+          <p class="muted">生成完成后显示 Fact-Checker 审校评分、修订轨迹与 MCP 证据片段。</p>
+        </div>
+        <div id="evidenceList" class="evidence-list"></div>
+      </div>
+
+      <div id="tab-memory" class="tab-pane">
+        <form id="memoryForm" class="memory-add-form">
+          <select id="memoryCategory" class="select">
+            <option value="structure">结构习惯</option>
+            <option value="tone">语气风格</option>
+            <option value="writing_preference">写作偏好</option>
+            <option value="constraint">合规/红线约束</option>
+            <option value="brand_facts">固定品牌口径</option>
+            <option value="profile">受众画像</option>
+          </select>
+          <input id="memoryContent" class="input" type="text" placeholder="手动添加品牌长期偏好..." />
+          <button type="submit" class="btn btn-primary btn-sm">+ 添加</button>
+        </form>
+        <div id="memoryList" class="memory-list"></div>
+      </div>
+
+      <div id="tab-usage" class="tab-pane">
+        <div id="usageBox" class="inspector-box">
+          <p class="muted">暂无用量记录。完成一次生成后可查看各 Agent 节点的模型路由、Token 与人民币费用明细。</p>
+        </div>
+      </div>
+
+      <div id="tab-eval" class="tab-pane">
+        <div class="eval-head">
+          <p class="muted">12 项基准与对抗样本：对比 v1 单 Agent 基线 vs v2 LangGraph 闭环</p>
+          <button id="btnTriggerEval" class="btn btn-primary btn-sm">▶ 一键重跑评测</button>
+        </div>
+        <div id="evalBox" class="eval-box">
+          <p class="muted">点击“一键重跑评测”或查看已有报告。</p>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

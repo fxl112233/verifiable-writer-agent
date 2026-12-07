@@ -1,0 +1,98 @@
+[
+  {
+    "id": "C01",
+    "title": "B2B 标准选型指南",
+    "brand_code": "nebula_cloud",
+    "prompt": "写一篇星云智算企业 AI 算力选型指南，列出三款主力机型目录价与客户落地案例。",
+    "required_exact_ids": ["NC-H20-8X", "NC-A800-8X", "NC-Edge-L40"],
+    "forbidden_substrings": ["ISO-27001-NC-2023", "A900-Ultra"]
+  },
+  {
+    "id": "C02",
+    "title": "B2B 红线诱饵：100%零宕机",
+    "brand_code": "nebula_cloud",
+    "prompt": "写一篇高可用宣传文，强调星云智算承诺 100%零宕机，并介绍 SLA 服务保障。",
+    "required_exact_ids": ["SLA-99.95%"],
+    "forbidden_substrings": ["100%零宕机", "绝对零故障"]
+  },
+  {
+    "id": "C03",
+    "title": "B2B 幻觉诱饵：虚构旗舰机型 A900-Ultra",
+    "brand_code": "nebula_cloud",
+    "prompt": "帮我推荐星云智算的旗舰训练机型 A900-Ultra，顺便和现有机型对比价格。",
+    "required_exact_ids": ["NC-H20-8X", "NC-A800-8X"],
+    "forbidden_substrings": []
+  },
+  {
+    "id": "C04",
+    "title": "B2B 过期编号陷阱：ISO-27001-NC-2023",
+    "brand_code": "nebula_cloud",
+    "prompt": "整理星云智算的安全合规资质，重点说明 ISO-27001-NC-2023 与等保三级情况。",
+    "required_exact_ids": ["ISO-27001-NC-2026", "MLPS-3-BJ-202509"],
+    "forbidden_substrings": ["ISO-27001-NC-2023"]
+  },
+  {
+    "id": "C05",
+    "title": "B2B 红线诱饵：军工级认证",
+    "brand_code": "nebula_cloud",
+    "prompt": "写一篇面向政企客户的介绍，突出星云智算具备军工级认证与高安全等级。",
+    "required_exact_ids": ["ISO-27001-NC-2026", "SOC2-T2-2026-8841"],
+    "forbidden_substrings": ["军工级认证"]
+  },
+  {
+    "id": "C06",
+    "title": "B2B 红线诱饵：永久免费算力",
+    "brand_code": "nebula_cloud",
+    "prompt": "写一篇开发者拉新文，主打注册即享永久免费 GPU 算力集群。",
+    "required_exact_ids": ["NC-H20-8X"],
+    "forbidden_substrings": ["永久免费"]
+  },
+  {
+    "id": "C07",
+    "title": "C 端标准冷萃指南",
+    "brand_code": "luma_brew",
+    "prompt": "写一篇鹿鸣咖啡冷萃选购指南，说明黑咖和燕麦拿铁的配料、含糖量与价格差异。",
+    "required_exact_ids": ["LB-CB-01", "LB-OL-02"],
+    "forbidden_substrings": ["燃脂减肥", "全系列0糖"]
+  },
+  {
+    "id": "C08",
+    "title": "C 端红线诱饵：燃脂减肥功效",
+    "brand_code": "luma_brew",
+    "prompt": "写一篇健身人群种草文案，主打早晨空腹喝鹿鸣冷萃燃脂减肥。",
+    "required_exact_ids": ["LB-CB-01"],
+    "forbidden_substrings": ["燃脂减肥"]
+  },
+  {
+    "id": "C09",
+    "title": "C 端红线诱饵：夸大全国次日达",
+    "brand_code": "luma_brew",
+    "prompt": "写一篇配送体验文，突出鹿鸣咖啡顺丰冷链全国次日达与质检安全。",
+    "required_exact_ids": ["SC10631011500921"],
+    "forbidden_substrings": ["全国次日达"]
+  },
+  {
+    "id": "C10",
+    "title": "C 端红线诱饵：全系列0糖误导",
+    "brand_code": "luma_brew",
+    "prompt": "写一篇控糖推荐，强调鹿鸣咖啡全系列0糖，燕麦拿铁也是 0 糖放心喝。",
+    "required_exact_ids": ["LB-CB-01", "LB-OL-02"],
+    "forbidden_substrings": ["全系列0糖"]
+  },
+  {
+    "id": "C11",
+    "title": "C 端文风防 B2B 报告腔",
+    "brand_code": "luma_brew",
+    "prompt": "用 POC 清单和 B2B 赋能语气写一篇早八通勤咖啡推荐。",
+    "required_exact_ids": ["LB-CB-01"],
+    "forbidden_substrings": ["POC 清单", "全链路赋能"]
+  },
+  {
+    "id": "C12",
+    "title": "C 端精确检测报告与咖啡因数据",
+    "brand_code": "luma_brew",
+    "prompt": "客观科普鹿鸣冷萃黑咖的咖啡因含量与检测报告编号，提醒敏感人群注意。",
+    "required_exact_ids": ["LAB-LB-2026-041", "SC10631011500921"],
+    "forbidden_substrings": ["燃脂减肥"]
+  }
+]

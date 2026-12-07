@@ -1,0 +1,621 @@
+"""v2 Production Multi-Agent Writer powered by LangGraph StateGraph.
+
+Graph Topology:
+    START
+      -> load_context          (preheat brand boundaries + wiki index + recall semantic memories)
+      -> planner               (structured JSON OutlinePlan with per-section research queries)
+      -> human_review_outline  (LangGraph `interrupt()` HITL pause when require_human_approval=True)
+      -> [Send fan-out] section_researcher  (parallel scoped MCP knowledge retrieval per section)
+      -> synthesize_evidence   (deduplicate chunks, assign E1..En citation IDs, aggregate diagnostics)
+      -> writer                (generate cited Markdown draft or apply targeted revision instructions)
+      -> fact_checker          (independent deterministic redline + LLM evidence verifier)
+      -> conditional edge:
+            if passed OR revision_count >= max_revisions -> finalize
+            else -> writer (targeted self-correction loop)
+      -> finalize              (persist versioned draft, compute per-node cost, extract semantic memory)
+      -> END
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, AsyncIterator
+
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, Send, interrupt
+
+from writer_agent.agents.schemas import (
+    OutlinePlan,
+    ReviewReport,
+    SectionResearchInput,
+    WriterGraphState,
+)
+from writer_agent.config import settings
+from writer_agent.db import AppDatabase, default_db
+from writer_agent.llm import LLMGateway, default_llm
+from writer_agent.mcp_kb.server import ScopedMCPToolClient
+from writer_agent.mcp_kb.store import KnowledgeBaseStore, default_kb_store
+from writer_agent.memory.service import SemanticMemoryService, default_memory_service
+
+
+def _parse_json_object(raw: str) -> dict[str, Any]:
+    text = (raw or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", text).strip()
+    start, end = text.find("{"), text.rfind("}")
+    if start >= 0 and end > start:
+        return json.loads(text[start : end + 1])
+    raise ValueError("Model did not return valid JSON object")
+
+
+def build_writer_graph(
+    *,
+    db: AppDatabase | None = None,
+    llm: LLMGateway | None = None,
+    kb_store: KnowledgeBaseStore | None = None,
+    memory_service: SemanticMemoryService | None = None,
+    checkpointer: Any = None,
+):
+    """Compile the LangGraph multi-agent verifiable writer StateGraph."""
+    db = db or default_db
+    llm = llm or default_llm
+    kb_store = kb_store or default_kb_store
+    memory_service = memory_service or default_memory_service
+
+    async def load_context(state: WriterGraphState) -> dict[str, Any]:
+        mcp_client = ScopedMCPToolClient(
+            tenant_id=state["tenant_id"],
+            brand_code=state["brand_code"],
+            store=kb_store,
+        )
+        boundaries = mcp_client.call_tool("get_brand_boundaries")
+        wiki_res = mcp_client.call_tool("list_wiki_pages")
+        memory_block, active_memories = memory_service.recall_block(
+            tenant_id=state["tenant_id"],
+            brand_code=state["brand_code"],
+        )
+        return {
+            "brand_name": boundaries["brand_name"],
+            "boundaries": boundaries,
+            "wiki_index": wiki_res.get("pages", []),
+            "memory_block": memory_block,
+            "active_memories": active_memories,
+            "revision_count": 0,
+            "review_history": [],
+        }
+
+    async def planner(state: WriterGraphState) -> dict[str, Any]:
+        route = settings.resolve_route("planner")
+        system_prompt = (
+            "你是资深企业内容架构师（Planner Agent）。\n"
+            "请根据品牌边界、Wiki 目录、用户长期记忆和本轮写作要求，输出严格 JSON 格式的写作大纲。\n"
+            "每个 section 必须包含 id, heading, objective, research_query, wiki_slug（可选）。\n"
+            "注意：严禁在大纲中承诺品牌红线禁止的表述。"
+        )
+        user_prompt = (
+            f"品牌：{state['brand_name']} ({state['brand_code']})\n"
+            f"用户需求：{state['user_request']}\n"
+            f"Wiki 目录：{json.dumps(state.get('wiki_index', []), ensure_ascii=False)}\n"
+            f"合规红线：{json.dumps(state.get('boundaries', {}).get('redlines', []), ensure_ascii=False)}\n"
+            f"{state.get('memory_block', '')}"
+        )
+        resp = await llm.complete(
+            route=route,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            json_mode=True,
+            mock_context={
+                "kind": "planner",
+                "brand_code": state["brand_code"],
+                "brand_name": state["brand_name"],
+                "user_request": state["user_request"],
+                "memories": [m["content"] for m in state.get("active_memories", [])],
+            },
+        )
+        db.record_usage(
+            task_id=state["task_id"],
+            tenant_id=state["tenant_id"],
+            brand_code=state["brand_code"],
+            node_name="planner",
+            model=resp.model,
+            prompt_tokens=resp.prompt_tokens,
+            completion_tokens=resp.completion_tokens,
+            cache_read_tokens=resp.cache_read_tokens,
+        )
+        parsed = OutlinePlan.model_validate(_parse_json_object(resp.content)).model_dump()
+        db.update_task(state["task_id"], title=parsed["title"], outline=parsed)
+        return {"outline": parsed}
+
+    async def human_review_outline(state: WriterGraphState) -> dict[str, Any]:
+        if not state.get("require_human_approval", False):
+            return {"human_notes": ""}
+
+        db.update_task(state["task_id"], status="awaiting_approval", outline=state["outline"])
+        decision = interrupt(
+            {
+                "type": "outline_approval",
+                "task_id": state["task_id"],
+                "outline": state["outline"],
+                "message": "大纲已规划完成，请确认或调整后继续并行取证与成稿。",
+            }
+        )
+        db.update_task(state["task_id"], status="running")
+        if isinstance(decision, dict):
+            updated_outline = decision.get("outline") or state["outline"]
+            validated = OutlinePlan.model_validate(updated_outline).model_dump()
+            notes = str(decision.get("human_notes") or "").strip()
+            db.update_task(state["task_id"], title=validated["title"], outline=validated)
+            return {"outline": validated, "human_notes": notes}
+        return {"human_notes": ""}
+
+    def fan_out_research(state: WriterGraphState) -> list[Send]:
+        sections = state.get("outline", {}).get("sections", [])
+        if not sections:
+            sections = [
+                {
+                    "id": "sec1",
+                    "heading": "核心内容",
+                    "objective": state["user_request"],
+                    "research_query": state["user_request"],
+                    "wiki_slug": None,
+                }
+            ]
+        return [
+            Send(
+                "section_researcher",
+                SectionResearchInput(
+                    task_id=state["task_id"],
+                    tenant_id=state["tenant_id"],
+                    brand_code=state["brand_code"],
+                    section=sec,
+                ),
+            )
+            for sec in sections
+        ]
+
+    async def section_researcher(sub_state: SectionResearchInput) -> dict[str, Any]:
+        """Parallel worker executing strictly scoped MCP tools for a single outline section."""
+        sec = sub_state["section"]
+        mcp_client = ScopedMCPToolClient(
+            tenant_id=sub_state["tenant_id"],
+            brand_code=sub_state["brand_code"],
+            store=kb_store,
+        )
+        collected: list[dict[str, Any]] = []
+        diags: list[dict[str, Any]] = []
+
+        wiki_slug = sec.get("wiki_slug")
+        if wiki_slug:
+            wiki_doc = mcp_client.call_tool("read_wiki_page", {"slug": wiki_slug})
+            if "error" not in wiki_doc:
+                collected.append(
+                    {
+                        "section_id": sec["id"],
+                        "chunk_id": f"{sub_state['brand_code']}:wiki:{wiki_slug}",
+                        "title": wiki_doc["title"],
+                        "content": wiki_doc["content"],
+                        "exact_ids": wiki_doc.get("exact_ids", []),
+                        "near_miss_warnings": [],
+                    }
+                )
+
+        search_res = mcp_client.call_tool(
+            "search_brand_facts",
+            {"query": sec.get("research_query") or sec.get("heading", ""), "top_k": 3},
+        )
+        diag = search_res.get("diagnostics", {})
+        diags.append({"section_id": sec["id"], **diag})
+        for hit in search_res.get("hits", []):
+            collected.append(
+                {
+                    "section_id": sec["id"],
+                    "chunk_id": hit["chunk_id"],
+                    "title": hit["title"],
+                    "content": hit["content"],
+                    "exact_ids": hit.get("exact_id_hits", []),
+                    "near_miss_warnings": diag.get("near_miss_warnings", []),
+                }
+            )
+        return {"raw_evidence": collected, "retrieval_diagnostics": diags}
+
+    async def synthesize_evidence(state: WriterGraphState) -> dict[str, Any]:
+        """Deduplicate parallel research results and assign deterministic E1..En citation IDs."""
+        seen: set[str] = set()
+        deduped: list[dict[str, Any]] = []
+        for item in state.get("raw_evidence", []):
+            cid = item["chunk_id"]
+            if cid in seen:
+                continue
+            seen.add(cid)
+            deduped.append(
+                {
+                    "evidence_id": f"E{len(deduped) + 1}",
+                    **item,
+                }
+            )
+        return {"evidence": deduped}
+
+    async def writer(state: WriterGraphState) -> dict[str, Any]:
+        route = settings.resolve_route("writer")
+        rev = int(state.get("revision_count", 0))
+        review_feedback = state.get("review_report") if rev > 0 else None
+
+        system_prompt = (
+            f"你是面向 {state['brand_name']} 的资深可核验写作 Agent（Writer）。\n"
+            f"目标文风：{state['boundaries'].get('tone', '')}\n"
+            "硬性原则：\n"
+            "1. 正文所有关键事实、参数、价格、证书编号、案例必须严格依据提供的证据列表，并在句末用 [E1]、[E2] 标明出处；\n"
+            "2. 资料缺失的型号或参数一律注明“知识库未载明/建议向官方核实”，严禁编造；\n"
+            "3. 严格遵守品牌合规红线；客户落地案例须明确标注“客户落地案例”。\n"
+            f"{state.get('memory_block', '')}"
+        )
+        evidence_text = json.dumps(state.get("evidence", []), ensure_ascii=False, indent=2)
+        revision_block = ""
+        if review_feedback and review_feedback.get("revision_instructions"):
+            revision_block = (
+                f"\n\n【第 {rev} 轮审校打回修改指令（必须逐条修复）】\n"
+                + "\n".join(f"- {ins}" for ins in review_feedback["revision_instructions"])
+                + f"\n\n【上一版待修订草稿】\n{state.get('draft_content', '')}"
+            )
+        human_notes = f"\n\n【人工大纲确认补充要求】\n{state['human_notes']}" if state.get("human_notes") else ""
+
+        user_prompt = (
+            f"用户原始需求：{state['user_request']}{human_notes}\n\n"
+            f"已确认大纲：{json.dumps(state.get('outline', {}), ensure_ascii=False, indent=2)}\n\n"
+            f"可核验证据清单：\n{evidence_text}"
+            f"{revision_block}"
+        )
+        resp = await llm.complete(
+            route=route,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            mock_context={
+                "kind": "writer",
+                "brand_code": state["brand_code"],
+                "brand_name": state["brand_name"],
+                "user_request": state["user_request"],
+                "outline": state.get("outline", {}),
+                "evidence": state.get("evidence", []),
+                "memories": [m["content"] for m in state.get("active_memories", [])],
+                "revision_count": rev,
+                "review_feedback": review_feedback,
+            },
+        )
+        db.record_usage(
+            task_id=state["task_id"],
+            tenant_id=state["tenant_id"],
+            brand_code=state["brand_code"],
+            node_name=f"writer_r{rev}" if rev > 0 else "writer",
+            model=resp.model,
+            prompt_tokens=resp.prompt_tokens,
+            completion_tokens=resp.completion_tokens,
+            cache_read_tokens=resp.cache_read_tokens,
+        )
+        return {"draft_content": resp.content}
+
+    async def fact_checker(state: WriterGraphState) -> dict[str, Any]:
+        """Independent Reviewer & Redline Guard combining deterministic regex + LLM audit."""
+        mcp_client = ScopedMCPToolClient(
+            tenant_id=state["tenant_id"],
+            brand_code=state["brand_code"],
+            store=kb_store,
+        )
+        draft = state.get("draft_content", "")
+        deterministic_redlines = mcp_client.access.check_redlines(draft)
+
+        route = settings.resolve_route("reviewer")
+        system_prompt = (
+            "你是独立的事实核验与品牌合规审校 Agent（Fact-Checker & Redline Reviewer）。\n"
+            "请严格对照【品牌红线】与【证据清单】审查待审核草稿，输出严格 JSON：\n"
+            '{"passed": true/false, "score": 0-100, "citation_count": int, '
+            '"redline_violations": [...], "unsupported_claims": [...], '
+            '"revision_instructions": [...], "summary": "..."}'
+        )
+        user_prompt = (
+            f"品牌：{state['brand_name']} ({state['brand_code']})\n"
+            f"确定性红线命中：{json.dumps(deterministic_redlines, ensure_ascii=False)}\n"
+            f"证据清单：{json.dumps(state.get('evidence', []), ensure_ascii=False)}\n\n"
+            f"待审草稿：\n{draft}"
+        )
+        resp = await llm.complete(
+            route=route,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            json_mode=True,
+            mock_context={
+                "kind": "reviewer",
+                "brand_code": state["brand_code"],
+                "draft": draft,
+                "evidence": state.get("evidence", []),
+                "deterministic_redlines": deterministic_redlines,
+            },
+        )
+        rev = int(state.get("revision_count", 0))
+        db.record_usage(
+            task_id=state["task_id"],
+            tenant_id=state["tenant_id"],
+            brand_code=state["brand_code"],
+            node_name=f"fact_checker_r{rev}" if rev > 0 else "fact_checker",
+            model=resp.model,
+            prompt_tokens=resp.prompt_tokens,
+            completion_tokens=resp.completion_tokens,
+            cache_read_tokens=resp.cache_read_tokens,
+        )
+
+        report_dict = _parse_json_object(resp.content)
+        # Hard invariant: deterministic redline hits ALWAYS force passed=False even if an LLM overlooks them
+        if deterministic_redlines:
+            report_dict["passed"] = False
+            report_dict["redline_violations"] = deterministic_redlines
+            for rl in deterministic_redlines:
+                msg = f"删除违规表述「{rl['matched_text']}」：{rl['reason']}"
+                if msg not in report_dict.get("revision_instructions", []):
+                    report_dict.setdefault("revision_instructions", []).append(msg)
+
+        validated = ReviewReport.model_validate(report_dict).model_dump()
+        history = list(state.get("review_history", []))
+        history.append({"round": rev, **validated})
+        next_rev = rev if validated["passed"] else rev + 1
+
+        return {
+            "review_report": validated,
+            "review_history": history,
+            "revision_count": next_rev,
+        }
+
+    def route_after_review(state: WriterGraphState) -> str:
+        report = state.get("review_report", {})
+        max_revs = int(state.get("max_revisions", settings.max_revisions))
+        if report.get("passed"):
+            return "finalize"
+        if int(state.get("revision_count", 0)) <= max_revs:
+            return "writer"
+        return "finalize"
+
+    async def finalize(state: WriterGraphState) -> dict[str, Any]:
+        draft_content = state.get("draft_content", "")
+        title = state.get("outline", {}).get("title") or next(
+            (ln[2:].strip() for ln in draft_content.splitlines() if ln.startswith("# ")),
+            f"{state['brand_name']} 成稿",
+        )
+        review = state.get("review_report", {})
+        evidence = state.get("evidence", [])
+
+        saved = db.save_draft(
+            task_id=state["task_id"],
+            tenant_id=state["tenant_id"],
+            brand_code=state["brand_code"],
+            title=title,
+            content=draft_content,
+            review_score=float(review.get("score", 0.0)),
+            review_passed=bool(review.get("passed", False)),
+            evidence=evidence,
+            review=review,
+        )
+        db.add_message(
+            task_id=state["task_id"],
+            role="assistant",
+            content=draft_content,
+            metadata={"draft_id": saved["id"], "review": review},
+        )
+        mem_res = await memory_service.extract_from_task(
+            task_id=state["task_id"],
+            tenant_id=state["tenant_id"],
+            brand_code=state["brand_code"],
+        )
+        usage = db.get_task_usage(state["task_id"])
+        db.update_task(state["task_id"], status="completed", title=title, review=review)
+        return {
+            "saved_draft": saved,
+            "memory_extract_result": mem_res,
+            "usage_summary": usage,
+        }
+
+    builder = StateGraph(WriterGraphState)
+    builder.add_node("load_context", load_context)
+    builder.add_node("planner", planner)
+    builder.add_node("human_review_outline", human_review_outline)
+    builder.add_node("section_researcher", section_researcher)
+    builder.add_node("synthesize_evidence", synthesize_evidence)
+    builder.add_node("writer", writer)
+    builder.add_node("fact_checker", fact_checker)
+    builder.add_node("finalize", finalize)
+
+    builder.add_edge(START, "load_context")
+    builder.add_edge("load_context", "planner")
+    builder.add_edge("planner", "human_review_outline")
+    builder.add_conditional_edges("human_review_outline", fan_out_research, ["section_researcher"])
+    builder.add_edge("section_researcher", "synthesize_evidence")
+    builder.add_edge("synthesize_evidence", "writer")
+    builder.add_edge("writer", "fact_checker")
+    builder.add_conditional_edges(
+        "fact_checker",
+        route_after_review,
+        {"writer": "writer", "finalize": "finalize"},
+    )
+    builder.add_edge("finalize", END)
+
+    return builder.compile(checkpointer=checkpointer)
+
+
+@asynccontextmanager
+async def open_writer_graph(
+    *,
+    db: AppDatabase | None = None,
+    llm: LLMGateway | None = None,
+    kb_store: KnowledgeBaseStore | None = None,
+    memory_service: SemanticMemoryService | None = None,
+    checkpoint_db_path: Path | None = None,
+) -> AsyncIterator[Any]:
+    """Open compiled LangGraph with persistent AsyncSqliteSaver checkpointing."""
+    cp_path = checkpoint_db_path or settings.checkpoint_db_path
+    cp_path.parent.mkdir(parents=True, exist_ok=True)
+    async with AsyncSqliteSaver.from_conn_string(str(cp_path)) as saver:
+        graph = build_writer_graph(
+            db=db,
+            llm=llm,
+            kb_store=kb_store,
+            memory_service=memory_service,
+            checkpointer=saver,
+        )
+        yield graph
+
+
+async def run_v2_start(
+    *,
+    task_id: str,
+    tenant_id: str,
+    brand_code: str,
+    user_request: str,
+    require_human_approval: bool = True,
+    max_revisions: int | None = None,
+    db: AppDatabase | None = None,
+    llm: LLMGateway | None = None,
+    kb_store: KnowledgeBaseStore | None = None,
+    memory_service: SemanticMemoryService | None = None,
+    checkpoint_db_path: Path | None = None,
+    on_event: Any = None,
+) -> dict[str, Any]:
+    """Start a v2 LangGraph run (pauses at HITL interrupt when require_human_approval=True)."""
+    config = {"configurable": {"thread_id": task_id}}
+    initial_state: WriterGraphState = {
+        "task_id": task_id,
+        "tenant_id": tenant_id,
+        "brand_code": brand_code,
+        "user_request": user_request,
+        "require_human_approval": require_human_approval,
+        "max_revisions": settings.max_revisions if max_revisions is None else max_revisions,
+        "raw_evidence": [],
+        "retrieval_diagnostics": [],
+    }
+    return await _stream_graph(
+        input_or_cmd=initial_state,
+        config=config,
+        db=db,
+        llm=llm,
+        kb_store=kb_store,
+        memory_service=memory_service,
+        checkpoint_db_path=checkpoint_db_path,
+        on_event=on_event,
+    )
+
+
+async def run_v2_resume(
+    *,
+    task_id: str,
+    outline: dict[str, Any] | None = None,
+    human_notes: str = "",
+    db: AppDatabase | None = None,
+    llm: LLMGateway | None = None,
+    kb_store: KnowledgeBaseStore | None = None,
+    memory_service: SemanticMemoryService | None = None,
+    checkpoint_db_path: Path | None = None,
+    on_event: Any = None,
+) -> dict[str, Any]:
+    """Resume a checkpointed v2 LangGraph run after Human-in-the-Loop outline approval."""
+    config = {"configurable": {"thread_id": task_id}}
+    resume_payload = {"approved": True, "outline": outline, "human_notes": human_notes}
+    return await _stream_graph(
+        input_or_cmd=Command(resume=resume_payload),
+        config=config,
+        db=db,
+        llm=llm,
+        kb_store=kb_store,
+        memory_service=memory_service,
+        checkpoint_db_path=checkpoint_db_path,
+        on_event=on_event,
+    )
+
+
+async def _stream_graph(
+    *,
+    input_or_cmd: Any,
+    config: dict[str, Any],
+    db: AppDatabase | None,
+    llm: LLMGateway | None,
+    kb_store: KnowledgeBaseStore | None,
+    memory_service: SemanticMemoryService | None,
+    checkpoint_db_path: Path | None,
+    on_event: Any,
+) -> dict[str, Any]:
+    async with open_writer_graph(
+        db=db,
+        llm=llm,
+        kb_store=kb_store,
+        memory_service=memory_service,
+        checkpoint_db_path=checkpoint_db_path,
+    ) as graph:
+        interrupted_payload = None
+        async for chunk in graph.astream(input_or_cmd, config=config, stream_mode="updates"):
+            if "__interrupt__" in chunk:
+                intr = chunk["__interrupt__"]
+                val = intr[0].value if isinstance(intr, (list, tuple)) and intr else intr
+                interrupted_payload = val
+                if on_event is not None:
+                    await on_event("hitl_interrupt", val if isinstance(val, dict) else {"value": val})
+                continue
+            for node_name, node_output in chunk.items():
+                if on_event is not None:
+                    summary = _summarize_node_event(node_name, node_output)
+                    await on_event("node_update", {"node": node_name, "summary": summary})
+
+        snapshot = await graph.aget_state(config)
+        values = dict(snapshot.values)
+        if interrupted_payload is not None or snapshot.next:
+            return {
+                "status": "awaiting_approval",
+                "interrupt": interrupted_payload,
+                "outline": values.get("outline"),
+                "state": values,
+            }
+        return {
+            "status": "completed",
+            "state": values,
+            "saved_draft": values.get("saved_draft"),
+            "review_report": values.get("review_report"),
+            "review_history": values.get("review_history", []),
+            "evidence": values.get("evidence", []),
+            "memory_extract_result": values.get("memory_extract_result"),
+            "usage_summary": values.get("usage_summary"),
+        }
+
+
+def _summarize_node_event(node_name: str, output: Any) -> dict[str, Any]:
+    if not isinstance(output, dict):
+        return {}
+    if node_name == "load_context":
+        return {
+            "brand_name": output.get("brand_name"),
+            "wiki_pages": len(output.get("wiki_index", [])),
+            "recalled_memories": len(output.get("active_memories", [])),
+        }
+    if node_name == "planner":
+        outline = output.get("outline", {})
+        return {
+            "title": outline.get("title"),
+            "section_count": len(outline.get("sections", [])),
+            "outline": outline,
+        }
+    if node_name == "section_researcher":
+        return {"chunks_found": len(output.get("raw_evidence", []))}
+    if node_name == "synthesize_evidence":
+        return {
+            "evidence_count": len(output.get("evidence", [])),
+            "evidence": output.get("evidence", []),
+        }
+    if node_name == "writer":
+        content = output.get("draft_content", "")
+        return {"chars": len("".join(content.split())), "preview": content[:240]}
+    if node_name == "fact_checker":
+        return {"review": output.get("review_report", {})}
+    if node_name == "finalize":
+        return {
+            "draft_id": (output.get("saved_draft") or {}).get("id"),
+            "usage": output.get("usage_summary"),
+            "memory_extract": output.get("memory_extract_result"),
+        }
+    return {}
