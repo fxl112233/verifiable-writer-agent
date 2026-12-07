@@ -39,8 +39,8 @@ from writer_agent.agents.schemas import (
 from writer_agent.config import settings
 from writer_agent.db import AppDatabase, default_db
 from writer_agent.llm import LLMGateway, default_llm
-from writer_agent.mcp_kb.server import ScopedMCPToolClient
-from writer_agent.mcp_kb.store import KnowledgeBaseStore, default_kb_store
+from writer_agent.mcp_kb.server import get_default_kb_store, make_tool_client
+from writer_agent.mcp_kb.store import KnowledgeBaseStore
 from writer_agent.memory.service import SemanticMemoryService, default_memory_service
 
 
@@ -65,11 +65,11 @@ def build_writer_graph(
     """Compile the LangGraph multi-agent verifiable writer StateGraph."""
     db = db or default_db
     llm = llm or default_llm
-    kb_store = kb_store or default_kb_store
+    kb_store = kb_store or get_default_kb_store()
     memory_service = memory_service or default_memory_service
 
     async def load_context(state: WriterGraphState) -> dict[str, Any]:
-        mcp_client = ScopedMCPToolClient(
+        mcp_client = make_tool_client(
             tenant_id=state["tenant_id"],
             brand_code=state["brand_code"],
             store=kb_store,
@@ -186,7 +186,7 @@ def build_writer_graph(
     async def section_researcher(sub_state: SectionResearchInput) -> dict[str, Any]:
         """Parallel worker executing strictly scoped MCP tools for a single outline section."""
         sec = sub_state["section"]
-        mcp_client = ScopedMCPToolClient(
+        mcp_client = make_tool_client(
             tenant_id=sub_state["tenant_id"],
             brand_code=sub_state["brand_code"],
             allowed_tools=set(AGENT_TOOL_POLICY["section_researcher"]),
@@ -309,7 +309,7 @@ def build_writer_graph(
 
     async def gap_researcher(state: WriterGraphState) -> dict[str, Any]:
         queries = list(state.get("review_report", {}).get("missing_evidence_queries", []))
-        client = ScopedMCPToolClient(
+        client = make_tool_client(
             tenant_id=state["tenant_id"],
             brand_code=state["brand_code"],
             allowed_tools=set(AGENT_TOOL_POLICY["gap_researcher"]),
@@ -345,7 +345,7 @@ def build_writer_graph(
 
     async def fact_checker(state: WriterGraphState) -> dict[str, Any]:
         """Independent Reviewer & Redline Guard combining deterministic regex + LLM audit."""
-        mcp_client = ScopedMCPToolClient(
+        mcp_client = make_tool_client(
             tenant_id=state["tenant_id"],
             brand_code=state["brand_code"],
             allowed_tools=set(AGENT_TOOL_POLICY["fact_checker"]),

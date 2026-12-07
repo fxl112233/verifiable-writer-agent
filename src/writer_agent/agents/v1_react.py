@@ -14,8 +14,8 @@ from typing import Any, Awaitable, Callable
 from writer_agent.config import settings
 from writer_agent.db import AppDatabase, default_db
 from writer_agent.llm import LLMGateway, default_llm
-from writer_agent.mcp_kb.server import ScopedMCPToolClient
-from writer_agent.mcp_kb.store import KnowledgeBaseStore, default_kb_store
+from writer_agent.mcp_kb.server import get_default_kb_store, make_tool_client
+from writer_agent.mcp_kb.store import KnowledgeBaseStore
 from writer_agent.memory.service import SemanticMemoryService, default_memory_service
 
 EventCallback = Callable[[str, dict[str, Any]], Awaitable[None]] | None
@@ -41,10 +41,10 @@ async def run_v1_baseline(
     """Run single-pass v1 ReAct writer and persist draft + usage."""
     db = db or default_db
     llm = llm or default_llm
-    kb_store = kb_store or default_kb_store
+    kb_store = kb_store or get_default_kb_store()
     memory_service = memory_service or default_memory_service
 
-    mcp_client = ScopedMCPToolClient(
+    mcp_client = make_tool_client(
         tenant_id=tenant_id,
         brand_code=brand_code,
         store=kb_store,

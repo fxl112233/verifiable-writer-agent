@@ -18,6 +18,8 @@ try:
 except ModuleNotFoundError:  # mcp 1.x compatibility
     from mcp.server.fastmcp import FastMCP as _MCPServer
 
+from writer_agent.config import settings
+from writer_agent.mcp_kb.remote_client import RemoteMCPKnowledgeStore, RemoteScopedMCPToolClient
 from writer_agent.mcp_kb.store import KnowledgeBaseStore, ScopedKnowledgeAccess, default_kb_store
 
 
@@ -114,6 +116,41 @@ class ScopedMCPToolClient:
 
         self.call_log.append({"tool": name, "args": args, "brand_code": self.access.bound_brand_code})
         return result
+
+
+def make_tool_client(
+    *,
+    tenant_id: str,
+    brand_code: str,
+    allowed_tools: set[str] | None = None,
+    store: Any = None,
+) -> ScopedMCPToolClient | RemoteScopedMCPToolClient:
+    """Build the scoped tool client for either local or remote knowledge."""
+    if isinstance(store, RemoteMCPKnowledgeStore):
+        return RemoteScopedMCPToolClient(
+            tenant_id=tenant_id,
+            brand_code=brand_code,
+            allowed_tools=allowed_tools,
+            store=store,
+        )
+    return ScopedMCPToolClient(
+        tenant_id=tenant_id,
+        brand_code=brand_code,
+        allowed_tools=allowed_tools,
+        store=store,
+    )
+
+
+def get_default_kb_store() -> KnowledgeBaseStore | RemoteMCPKnowledgeStore:
+    """Resolve the configured knowledge backend, falling back to local data."""
+    if settings.kb_backend == "remote_mcp" and settings.remote_mcp_url:
+        return RemoteMCPKnowledgeStore(
+            url=settings.remote_mcp_url,
+            api_key=settings.remote_mcp_api_key,
+            dialect=settings.remote_mcp_dialect,
+            timeout=settings.remote_mcp_timeout,
+        )
+    return default_kb_store
 
 
 def main() -> None:

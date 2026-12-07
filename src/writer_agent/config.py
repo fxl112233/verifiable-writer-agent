@@ -55,6 +55,12 @@ class Settings(BaseSettings):
     max_revisions: int = 2
     memory_enabled: bool = True
 
+    kb_backend: str = "local"
+    remote_mcp_url: str = ""
+    remote_mcp_api_key: str = ""
+    remote_mcp_dialect: str = "auto"
+    remote_mcp_timeout: float = 30.0
+
     @property
     def runtime_path(self) -> Path:
         p = Path(self.runtime_dir)

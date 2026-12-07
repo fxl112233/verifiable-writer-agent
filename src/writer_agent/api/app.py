@@ -17,7 +17,8 @@ from writer_agent.agents.v2_langgraph import run_v2_resume, run_v2_start
 from writer_agent.config import PROJECT_ROOT, settings
 from writer_agent.db import AppDatabase, default_db
 from writer_agent.llm import LLMGateway, default_llm
-from writer_agent.mcp_kb.store import KnowledgeBaseStore, default_kb_store
+from writer_agent.mcp_kb.server import get_default_kb_store
+from writer_agent.mcp_kb.store import KnowledgeBaseStore
 from writer_agent.memory.service import SemanticMemoryService, default_memory_service
 
 FRONTEND_DIR = PROJECT_ROOT / "frontend"
@@ -75,7 +76,7 @@ def create_app(
 ) -> FastAPI:
     app_db = db or default_db
     app_llm = llm or default_llm
-    app_kb = kb_store or default_kb_store
+    app_kb = kb_store or get_default_kb_store()
     app_mem = memory_service or SemanticMemoryService(db=app_db, llm=app_llm)
     app_cp = checkpoint_db_path or settings.checkpoint_db_path
 
@@ -100,6 +101,7 @@ def create_app(
         return {
             "ok": True,
             "provider": settings.llm_provider,
+            "kb_backend": settings.kb_backend,
             "routes": {
                 role: settings.resolve_route(role).model  # type: ignore[arg-type]
                 for role in ("planner", "researcher", "writer", "reviewer", "memory")
@@ -112,8 +114,9 @@ def create_app(
         brands = app_kb.list_brands()
         for b in brands:
             kb = app_kb.get_brand(b["brand_code"])
-            b["redlines"] = kb.boundaries.get("redlines", [])
-            b["approved_claims"] = kb.boundaries.get("approved_claims", [])
+            boundaries = kb.get("boundaries", kb) if isinstance(kb, dict) else kb.boundaries
+            b["redlines"] = boundaries.get("redlines", [])
+            b["approved_claims"] = boundaries.get("approved_claims", [])
         return {"items": brands}
 
     @app.get("/api/tasks")
