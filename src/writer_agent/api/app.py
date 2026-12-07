@@ -136,6 +136,7 @@ def create_app(
             "drafts": drafts,
             "usage": usage,
             "messages": messages,
+            "traces": app_db.list_traces(task_id),
         }
 
     @app.delete("/api/tasks/{task_id}")
@@ -217,6 +218,8 @@ def create_app(
                                         "evidence": res.get("evidence", []),
                                         "memory_extract_result": res.get("memory_extract_result"),
                                         "usage_summary": res.get("usage_summary"),
+                                        "termination_reason": res.get("termination_reason"),
+                                        "traces": res.get("traces", app_db.list_traces(task_id)),
                                     },
                                 )
                             )
@@ -286,6 +289,8 @@ def create_app(
                                 "evidence": res.get("evidence", []),
                                 "memory_extract_result": res.get("memory_extract_result"),
                                 "usage_summary": res.get("usage_summary"),
+                                "termination_reason": res.get("termination_reason"),
+                                "traces": res.get("traces", app_db.list_traces(task_id)),
                             },
                         )
                     )
@@ -328,6 +333,13 @@ def create_app(
                 include_inactive=include_inactive,
             )
         }
+
+    @app.get("/api/memories/timeline")
+    async def memory_timeline(
+        tenant_id: str = Query(default="demo_tenant"),
+        brand_code: str = Query(...),
+    ):
+        return {"items": app_mem.get_memory_timeline(tenant_id=tenant_id, brand_code=brand_code)}
 
     @app.post("/api/memories")
     async def create_memory(req: CreateMemoryRequest):

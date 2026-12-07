@@ -35,9 +35,11 @@ flowchart TD
     RES2 --> SYN
     RESN --> SYN
     SYN --> WRITER["writer\n带内联引用 [E1] 成稿 / 定点修订"]
-    WRITER --> CHECK["fact_checker\n确定性红线规则 + 独立审校 Agent"]
-    CHECK -->|"不通过且未达最大修订轮数"| WRITER
-    CHECK -->|"审校通过 / 达到上限"| FIN["finalize\n版本化落稿 + 节点费用核算 + ADD/UPDATE/INVALIDATE 记忆沉淀"]
+    WRITER --> CHECK["fact_checker\n独立盲审：确定性红线 + 审校 Agent\n(停滞熔断 / 预算熔断 / 双轨路由)"]
+    CHECK -->|"缺关键证据 (gap_research_count<1)"| GAP["gap_researcher\n定点 MCP 补查"]
+    GAP --> SYN
+    CHECK -->|"红线/引用待修且未触发熔断"| WRITER
+    CHECK -->|"passed / stagnation / budget / max_revisions"| FIN["finalize\n版本化落稿 + 全链路 Trace + 分层双时态记忆沉淀"]
     FIN --> DONE([END])
 ```
 
@@ -50,11 +52,15 @@ flowchart TD
   - 独立 `MCPServer`（兼容 MCP 2.x / 1.x）暴露 `get_brand_boundaries`、`list_wiki_pages`、`read_wiki_page`、`search_brand_facts`；
   - **服务端强制作用域绑定（Anti-Override Scope Guard）**：模型试图通过参数改写 `brand_code` 跨品牌查询时直接抛 `PermissionError` 拦截；
   - **精确编号防误引（Retrieval Guard）**：识别证书/SKU/SLA 编号（如 `ISO-27001-NC-2026`、`SOC2-T2-2026-8841`、`SLA-99.95%`、`SC10631011500921`），对精确命中加权、对同前缀近邻编号输出诊断告警。
-- **独立 Fact-Checker & Redline Reviewer 审校回环**：写作与审校解耦，结合确定性红线正则 + 独立审校模型校验证据引用与编号合规性，不通过则生成逐条修改指令回环给 Writer 定点修正。
-- **语义冲突覆盖长期记忆（`ADD / UPDATE / INVALIDATE`）**：
-  - 严格按 `(tenant_id, brand_code)` 隔离，只从 `role="user"` 消息抽取，双层过滤一次性任务指令；
-  - 面对冲突偏好自动执行 `UPDATE`（标记旧记录 `status='superseded', superseded_by=<new_id>`）或 `INVALIDATE`；
-  - 尊重运营人工决定：自动抽取绝不复活人工删除或停用的记忆，并处理软删墓碑的唯一键释放。
+- **生产级多 Agent 护栏（6 大经典坑全拦截）**：
+  - **按角色最小权限工具白名单（`AGENT_TOOL_POLICY`）**：`Planner`/`Writer` 零工具、`Researcher` 只读绑定品牌、`gap_researcher` 仅限 `search_brand_facts`、`Fact-Checker` 仅限红线核验并执行独立盲审；
+  - **双轨回环路由 + 防振荡双熔断**：缺证据走 `gap_researcher -> synthesize_evidence -> writer` 补查，红线/风格走 `writer` 定点修订；同时内置**停滞熔断（`stagnation_detected`）**与**预算熔断（`budget_exceeded`）**杜绝无限死循环烧钱；
+  - **并行容错与确定性引用合并**：单个 `Send()` 分节取证异常隔离到 `research_errors` 不拖垮兄弟分支，合并前按 `(section_id, chunk_id)` 确定性排序，杜绝引用号 `[E1]` 乱序漂移；
+  - **结构化输出校验重试（`complete_structured`）**与 **全链路节点 Trace 账本（`agent_traces`）**。
+- **分层双时态长期记忆（融合 Mem0 + Letta/MemGPT + Zep/Graphiti 精华）**：
+  - **Letta/MemGPT 分层**：`Core Memory`（约束/画像/固定口径，600 字预算常驻 Prompt）+ `Archival Recall`（结构/语气/习惯，按 `0.55×相关性 + 0.25×重要性 + 0.20×时间衰减` 动态召回，700 字预算）；
+  - **Mem0 整合动作**：只读用户消息，输出 `ADD / UPDATE / INVALIDATE / NOOP`，并通过召回反馈循环自动累加 `hits` 与 `last_recalled_at`；
+  - **Zep/Graphiti 双时态审计**：记录 `valid_from`、`valid_until`、`superseded_by`，提供 `/api/memories/timeline` 时间线回溯，且自动抽取绝不复活运营人工删除/停用的记忆。
 - **分角色多模型路由 & `Decimal` 价格版本快照**：按 `planner / researcher / writer / reviewer / memory` 分级路由（禁止跨网关静默降级）；基于 `Decimal` 高精度计算与价格版本表核算每节点 Token、Cache Read 折扣与人民币费用，历史账单不受后续调价影响。
 
 ---
@@ -99,11 +105,11 @@ python -m writer_agent.mcp_kb.server --tenant demo_tenant --brand nebula_cloud
 
 ## 5. 测试与 A/B Eval 评测结果
 
-### 运行全量自动化测试（12/12）
+### 运行全量自动化测试（19/19）
 ```bash
 pytest -v
 ```
-覆盖：精确编号防误引、跨品牌越权拦截、MCP 工具注册、语义记忆 `ADD/UPDATE/INVALIDATE` 与墓碑键释放、`Decimal` 价格版本快照、LangGraph HITL 断点恢复与红线自修正回环、FastAPI SSE 全链路。
+覆盖：精确编号防误引、跨品牌越权拦截、MCP 工具注册、按角色工具 RBAC、停滞熔断、预算熔断、双轨 `gap_researcher` 补查、并行局部故障隔离与确定性合并、结构化输出重试、全链路 `agent_traces`、分层双时态记忆（Core/Archival 相关性召回 + `valid_from/valid_until` + `NOOP` + 软删墓碑键释放）、`Decimal` 价格版本快照、LangGraph HITL 断点恢复与 FastAPI SSE 全链路。
 
 ### 运行 12 项 v1 vs v2 A/B 基准评测
 ```bash

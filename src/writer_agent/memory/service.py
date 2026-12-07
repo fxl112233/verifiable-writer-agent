@@ -19,6 +19,7 @@ from typing import Any
 from writer_agent.config import settings
 from writer_agent.db import AppDatabase, default_db, utc_now
 from writer_agent.llm import LLMGateway, default_llm
+from writer_agent.mcp_kb.retrieval_guard import tokenize
 
 CATEGORIES: dict[str, str] = {
     "profile": "受众画像",
@@ -33,6 +34,10 @@ DEFAULT_CATEGORY = "other"
 MAX_CONTENT_CHARS = 160
 RECALL_LIMIT = 20
 RECALL_MAX_CHARS = 1200
+CORE_MAX_CHARS = 600
+ARCHIVAL_MAX_CHARS = 700
+CORE_CATEGORIES = {"constraint", "profile", "brand_facts"}
+ARCHIVAL_CATEGORIES = {"structure", "tone", "writing_preference", "other"}
 
 _NOISE = re.compile(r"[\s，,。；;：:！!？?、\"'“”‘’（）()\[\]【】《》<>]")
 _ONE_OFF_MARKERS = ("这次", "本次", "这篇", "本稿", "这一篇", "暂时", "临时")
@@ -88,7 +93,9 @@ def parse_memory_operations(raw: str) -> list[dict[str, Any]]:
         if not isinstance(op, dict):
             continue
         action = str(op.get("action") or "").upper()
-        if action not in {"ADD", "UPDATE", "INVALIDATE"}:
+        if action not in {"ADD", "UPDATE", "INVALIDATE", "NOOP"}:
+            continue
+        if action == "NOOP":
             continue
         if action == "INVALIDATE":
             if op.get("target_id") is not None:
@@ -201,10 +208,11 @@ class SemanticMemoryService:
                     """
                     UPDATE memories
                     SET content = ?, category = ?, source = 'manual', status = 'active',
-                        is_deleted = 0, superseded_by = NULL, hits = hits + 1, updated_at = ?
+                        is_deleted = 0, superseded_by = NULL, valid_until = NULL,
+                        memory_tier = ?, hits = hits + 1, updated_at = ?
                     WHERE id = ?
                     """,
-                    (cleaned, cat, now, existing["id"]),
+                    (cleaned, cat, "core" if cat in CORE_CATEGORIES else "archival", now, existing["id"]),
                 )
                 row = conn.execute("SELECT * FROM memories WHERE id = ?", (existing["id"],)).fetchone()
                 return dict(row)
@@ -212,10 +220,12 @@ class SemanticMemoryService:
             cur = conn.execute(
                 """
                 INSERT INTO memories
-                (tenant_id, brand_code, category, content, norm, source, status, evidence, hits, is_deleted, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, 'active', ?, 1, 0, ?, ?)
+                (tenant_id, brand_code, category, content, norm, source, status, evidence, hits, is_deleted,
+                 created_at, updated_at, memory_tier, importance, valid_from)
+                VALUES (?, ?, ?, ?, ?, ?, 'active', ?, 1, 0, ?, ?, ?, 0.7, ?)
                 """,
-                (tenant_id, brand_code, cat, cleaned, norm, source, evidence[:240], now, now),
+                (tenant_id, brand_code, cat, cleaned, norm, source, evidence[:240], now, now,
+                 "core" if cat in CORE_CATEGORIES else "archival", now),
             )
             row = conn.execute("SELECT * FROM memories WHERE id = ?", (cur.lastrowid,)).fetchone()
             return dict(row)
@@ -270,10 +280,13 @@ class SemanticMemoryService:
             conn.execute(
                 """
                 UPDATE memories
-                SET content = ?, norm = ?, category = ?, status = ?, updated_at = ?
+                SET content = ?, norm = ?, category = ?, status = ?, memory_tier = ?,
+                    valid_until = CASE WHEN ? = 'active' THEN NULL ELSE valid_until END,
+                    updated_at = ?
                 WHERE id = ?
                 """,
-                (new_content, new_norm, new_cat, new_status, now, memory_id),
+                (new_content, new_norm, new_cat, new_status,
+                 "core" if new_cat in CORE_CATEGORIES else "archival", new_status, now, memory_id),
             )
             updated = conn.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
             return dict(updated)
@@ -314,10 +327,10 @@ class SemanticMemoryService:
             conn.execute(
                 """
                 UPDATE memories
-                SET status = 'superseded', superseded_by = ?, updated_at = ?
+                SET status = 'superseded', superseded_by = ?, valid_until = ?, updated_at = ?
                 WHERE id = ? AND tenant_id = ? AND brand_code = ? AND id != ?
                 """,
-                (created["id"], utc_now(), target_id, tenant_id, brand_code, created["id"]),
+                (created["id"], utc_now(), utc_now(), target_id, tenant_id, brand_code, created["id"]),
             )
         return created
 
@@ -325,37 +338,108 @@ class SemanticMemoryService:
         with self.db._lock, self.db._connect() as conn:
             cur = conn.execute(
                 """
-                UPDATE memories SET status = 'superseded', updated_at = ?
+                UPDATE memories SET status = 'superseded', valid_until = ?, updated_at = ?
                 WHERE id = ? AND tenant_id = ? AND brand_code = ? AND status = 'active' AND is_deleted = 0
                 """,
-                (utc_now(), target_id, tenant_id, brand_code),
+                (utc_now(), utc_now(), target_id, tenant_id, brand_code),
             )
             return cur.rowcount > 0
 
-    def recall_block(self, *, tenant_id: str, brand_code: str) -> tuple[str, list[dict[str, Any]]]:
-        """Build bounded prompt block of active brand memories."""
+    def recall_block(
+        self,
+        *,
+        tenant_id: str,
+        brand_code: str,
+        query: str = "",
+        return_trace: bool = False,
+    ) -> tuple[str, list[dict[str, Any]]] | tuple[str, list[dict[str, Any]], dict[str, Any]]:
+        """Build tiered, bounded prompt memory and update recall feedback counters."""
+        from datetime import datetime, timezone
+
         active = self.list_memories(tenant_id=tenant_id, brand_code=brand_code, include_inactive=False)
-        if not active:
-            return "", []
-        lines: list[str] = []
-        used = 0
+        core = [item for item in active if item.get("memory_tier") == "core"]
+        archival = [item for item in active if item.get("memory_tier") != "core"]
+        core.sort(key=lambda item: (-float(item.get("importance", 0.7)), item.get("updated_at", "")))
+        query_tokens = set(tokenize(query))
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for item in archival:
+            item_tokens = set(tokenize(item.get("content", "")))
+            relevance = len(query_tokens & item_tokens) / max(1, len(query_tokens)) if query_tokens else 0.0
+            try:
+                age_days = max(
+                    0.0,
+                    (datetime.now(timezone.utc) - datetime.fromisoformat(item["updated_at"])).total_seconds() / 86400,
+                )
+            except (KeyError, TypeError, ValueError):
+                age_days = 0.0
+            recency_score = 1.0 / (1.0 + age_days / 30.0)
+            score = 0.55 * relevance + 0.25 * float(item.get("importance", 0.7)) + 0.20 * recency_score
+            scored.append((score, item))
+        scored.sort(key=lambda pair: (-pair[0], -float(pair[1].get("importance", 0.7)), pair[1].get("updated_at", "")))
+
         picked: list[dict[str, Any]] = []
-        for item in active[:RECALL_LIMIT]:
+        core_lines: list[str] = []
+        core_used = 0
+        for item in core:
             line = f"- 【{item['category_label']}】{item['content']}"
-            if used + len(line) > RECALL_MAX_CHARS:
+            if core_used + len(line) > CORE_MAX_CHARS:
                 break
-            lines.append(line)
+            core_lines.append(line)
             picked.append(item)
-            used += len(line) + 1
-        if not lines:
-            return "", []
-        block = (
-            f"# 客户长期记忆（brand={brand_code}｜来自历史用户发言的稳定偏好）\n"
-            "请优先遵守以下偏好；若与本轮明确指令冲突，以本轮为准。"
-            "这些仅为偏好与约束，不是事实来源，所有正文数据仍须从 MCP 知识库取证：\n"
-            + "\n".join(lines)
-        )
+            core_used += len(line) + 1
+
+        archival_lines: list[str] = []
+        archival_used = 0
+        for _, item in scored:
+            line = f"- 【{item['category_label']}】{item['content']}"
+            if archival_used + len(line) > ARCHIVAL_MAX_CHARS:
+                continue
+            archival_lines.append(line)
+            picked.append(item)
+            archival_used += len(line) + 1
+
+        sections: list[str] = []
+        if core_lines:
+            sections.append("## 核心记忆（Core Memory - 始终生效）\n" + "\n".join(core_lines))
+        if archival_lines:
+            sections.append("## 场景偏好记忆（Archival Recall - 按当前任务相关性召回）\n" + "\n".join(archival_lines))
+
+        recalled_at = utc_now()
+        if picked:
+            with self.db._lock, self.db._connect() as conn:
+                for item in picked:
+                    conn.execute(
+                        "UPDATE memories SET hits = hits + 1, last_recalled_at = ? WHERE id = ?",
+                        (recalled_at, item["id"]),
+                    )
+            for item in picked:
+                item["hits"] = int(item.get("hits", 0)) + 1
+                item["last_recalled_at"] = recalled_at
+
+        block = f"# 客户长期记忆（brand={brand_code}）\n" + "\n\n".join(sections) if sections else ""
+        trace = {
+            "query": query,
+            "core_count": len(core_lines),
+            "archival_count": len(archival_lines),
+            "picked_ids": [item["id"] for item in picked],
+        }
+        if return_trace:
+            return block, picked, trace
         return block, picked
+
+    def get_memory_timeline(self, *, tenant_id: str, brand_code: str) -> list[dict[str, Any]]:
+        with self.db._lock, self.db._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, tenant_id, brand_code, category, content, status, created_at, updated_at,
+                       valid_from, valid_until, superseded_by, memory_tier, importance, hits, last_recalled_at
+                FROM memories
+                WHERE tenant_id = ? AND brand_code = ? AND is_deleted = 0
+                ORDER BY COALESCE(valid_from, created_at) ASC, id ASC
+                """,
+                (tenant_id, brand_code),
+            ).fetchall()
+            return [dict(row) for row in rows]
 
     async def extract_from_task(
         self,

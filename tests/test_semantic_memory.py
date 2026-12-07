@@ -69,3 +69,75 @@ def test_one_off_instruction_filter():
     assert looks_one_off("这篇写 800 字") is True
     assert looks_one_off("先给我 3 个标题") is True
     assert looks_one_off("以后默认写 1500 字左右") is False
+
+
+@pytest.mark.asyncio
+async def test_tiered_core_archival_recall_relevance_and_bitemporal_timeline(tmp_path: Path):
+    from writer_agent.memory.service import parse_memory_operations
+
+    # NOOP operations are cleanly ignored
+    assert parse_memory_operations('{"operations":[{"action":"NOOP"}]}') == []
+
+    db = AppDatabase(tmp_path / "tiered.db")
+    svc = SemanticMemoryService(db=db)
+
+    # Core memory (constraint) is always recalled first
+    core_item = svc.add_memory(
+        tenant_id="t1",
+        brand_code="nebula_cloud",
+        category="constraint",
+        content="对外统一引用最新 ISO-27001-NC-2026 证书编号",
+        source="manual",
+    )
+    # Two archival memories: one relevant to SLA/合规, one relevant to 价格/选型
+    arch_sla = svc.add_memory(
+        tenant_id="t1",
+        brand_code="nebula_cloud",
+        category="writing_preference",
+        content="写 SLA 可用性与赔偿梯度时请按分点表格呈现",
+        source="manual",
+    )
+    arch_price = svc.add_memory(
+        tenant_id="t1",
+        brand_code="nebula_cloud",
+        category="structure",
+        content="介绍 GPU 机型目录价时先给成本对比清单",
+        source="manual",
+    )
+    assert core_item["memory_tier"] == "core"
+    assert arch_sla["memory_tier"] == "archival"
+    assert arch_price["memory_tier"] == "archival"
+
+    block, picked, trace = svc.recall_block(
+        tenant_id="t1",
+        brand_code="nebula_cloud",
+        query="请重点写 SLA 可用性与赔偿梯度说明",
+        return_trace=True,
+    )
+    assert "## 核心记忆（Core Memory" in block
+    assert "## 场景偏好记忆（Archival Recall" in block
+    # Core item is first; relevant archival item ranks ahead of unrelated archival item
+    assert picked[0]["id"] == core_item["id"]
+    assert picked[1]["id"] == arch_sla["id"]
+    assert trace["core_count"] == 1
+    assert trace["archival_count"] == 2
+    # Feedback loop updated hits and last_recalled_at
+    assert picked[0]["hits"] == 2
+    assert picked[0]["last_recalled_at"] is not None
+
+    # Bi-temporal timeline records valid_from and valid_until after supersede
+    replaced = svc.supersede_memory(
+        target_id=arch_price["id"],
+        tenant_id="t1",
+        brand_code="nebula_cloud",
+        new_content="介绍 GPU 机型目录价时统一用三栏价格表",
+        category="structure",
+    )
+    assert replaced is not None
+    timeline = svc.get_memory_timeline(tenant_id="t1", brand_code="nebula_cloud")
+    old_entry = next(m for m in timeline if m["id"] == arch_price["id"])
+    assert old_entry["status"] == "superseded"
+    assert old_entry["superseded_by"] == replaced["id"]
+    assert old_entry["valid_from"] is not None
+    assert old_entry["valid_until"] is not None
+

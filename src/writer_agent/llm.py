@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from openai import AsyncOpenAI
+from pydantic import BaseModel, ValidationError
 
 from writer_agent.config import ModelRoute, settings
 
@@ -31,6 +32,19 @@ class LLMResponse:
 
 def _approx_tokens(text: str) -> int:
     return max(32, int(len(text or "") * 0.7))
+
+
+def _parse_json_for_schema(raw: str) -> dict[str, Any]:
+    text = (raw or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", text).strip()
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        raise ValueError("Model did not return valid JSON object")
+    payload = json.loads(text[start : end + 1])
+    if not isinstance(payload, dict):
+        raise ValueError("Model JSON output must be an object")
+    return payload
 
 
 class LLMGateway:
@@ -86,6 +100,45 @@ class LLMGateway:
             completion_tokens=comp_tok,
             cache_read_tokens=cache_tok,
         )
+
+    async def complete_structured(
+        self,
+        *,
+        route: ModelRoute,
+        system_prompt: str,
+        user_prompt: str,
+        schema_cls: type[BaseModel],
+        mock_context: dict[str, Any] | None = None,
+        max_retries: int = 2,
+    ) -> tuple[BaseModel, LLMResponse]:
+        """Complete, parse, and validate structured output with bounded retries."""
+        prompt = user_prompt
+        responses: list[LLMResponse] = []
+        last_error: Exception | None = None
+        for attempt in range(max_retries + 1):
+            resp = await self.complete(
+                route=route,
+                system_prompt=system_prompt,
+                user_prompt=prompt,
+                json_mode=True,
+                mock_context=mock_context,
+            )
+            responses.append(resp)
+            try:
+                parsed = _parse_json_for_schema(resp.content)
+                return schema_cls.model_validate(parsed), LLMResponse(
+                    content=resp.content,
+                    model=resp.model,
+                    prompt_tokens=sum(r.prompt_tokens for r in responses),
+                    completion_tokens=sum(r.completion_tokens for r in responses),
+                    cache_read_tokens=sum(r.cache_read_tokens for r in responses),
+                )
+            except (ValueError, ValidationError) as exc:
+                last_error = exc
+                if attempt >= max_retries:
+                    break
+                prompt = f"{user_prompt}\n\nPrevious parse/validation error: {exc}"
+        raise ValueError(f"Structured output validation failed after {max_retries + 1} attempts: {last_error}")
 
     # ── High-fidelity deterministic mock engine ──────────────────────
 

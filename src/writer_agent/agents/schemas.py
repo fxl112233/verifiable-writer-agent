@@ -8,6 +8,15 @@ from typing import Annotated, Any, TypedDict
 from pydantic import BaseModel, Field
 
 
+AGENT_TOOL_POLICY: dict[str, tuple[str, ...]] = {
+    "planner": (),
+    "section_researcher": ("read_wiki_page", "search_brand_facts"),
+    "gap_researcher": ("search_brand_facts",),
+    "writer": (),
+    "fact_checker": ("check_redlines",),
+}
+
+
 class OutlineSection(BaseModel):
     id: str
     heading: str
@@ -41,6 +50,8 @@ class ReviewReport(BaseModel):
     unsupported_claims: list[str] = Field(default_factory=list)
     revision_instructions: list[str] = Field(default_factory=list)
     summary: str = ""
+    missing_evidence_queries: list[str] = Field(default_factory=list)
+    termination_reason: str = ""
 
 
 class SectionResearchInput(TypedDict):
@@ -59,6 +70,9 @@ class WriterGraphState(TypedDict, total=False):
     user_request: str
     require_human_approval: bool
     max_revisions: int
+    max_cost_cny: float
+    gap_research_count: int
+    termination_reason: str
 
     # Preheated & recalled context
     boundaries: dict[str, Any]
@@ -74,6 +88,8 @@ class WriterGraphState(TypedDict, total=False):
     raw_evidence: Annotated[list[dict[str, Any]], operator.add]
     evidence: list[dict[str, Any]]
     retrieval_diagnostics: Annotated[list[dict[str, Any]], operator.add]
+    research_errors: Annotated[list[dict[str, Any]], operator.add]
+    memory_recall_trace: dict[str, Any]
 
     # Drafting & Fact-Checking loop
     draft_content: str

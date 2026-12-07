@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -29,6 +30,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, Send, interrupt
 
 from writer_agent.agents.schemas import (
+    AGENT_TOOL_POLICY,
     OutlinePlan,
     ReviewReport,
     SectionResearchInput,
@@ -74,9 +76,11 @@ def build_writer_graph(
         )
         boundaries = mcp_client.call_tool("get_brand_boundaries")
         wiki_res = mcp_client.call_tool("list_wiki_pages")
-        memory_block, active_memories = memory_service.recall_block(
+        memory_block, active_memories, memory_trace = memory_service.recall_block(
             tenant_id=state["tenant_id"],
             brand_code=state["brand_code"],
+            query=state["user_request"],
+            return_trace=True,
         )
         return {
             "brand_name": boundaries["brand_name"],
@@ -86,6 +90,8 @@ def build_writer_graph(
             "active_memories": active_memories,
             "revision_count": 0,
             "review_history": [],
+            "gap_research_count": 0,
+            "memory_recall_trace": memory_trace,
         }
 
     async def planner(state: WriterGraphState) -> dict[str, Any]:
@@ -103,11 +109,11 @@ def build_writer_graph(
             f"合规红线：{json.dumps(state.get('boundaries', {}).get('redlines', []), ensure_ascii=False)}\n"
             f"{state.get('memory_block', '')}"
         )
-        resp = await llm.complete(
+        parsed_model, resp = await llm.complete_structured(
             route=route,
             system_prompt=system_prompt,
             user_prompt=user_prompt,
-            json_mode=True,
+            schema_cls=OutlinePlan,
             mock_context={
                 "kind": "planner",
                 "brand_code": state["brand_code"],
@@ -126,7 +132,7 @@ def build_writer_graph(
             completion_tokens=resp.completion_tokens,
             cache_read_tokens=resp.cache_read_tokens,
         )
-        parsed = OutlinePlan.model_validate(_parse_json_object(resp.content)).model_dump()
+        parsed = parsed_model.model_dump()
         db.update_task(state["task_id"], title=parsed["title"], outline=parsed)
         return {"outline": parsed}
 
@@ -183,50 +189,54 @@ def build_writer_graph(
         mcp_client = ScopedMCPToolClient(
             tenant_id=sub_state["tenant_id"],
             brand_code=sub_state["brand_code"],
+            allowed_tools=set(AGENT_TOOL_POLICY["section_researcher"]),
             store=kb_store,
         )
         collected: list[dict[str, Any]] = []
         diags: list[dict[str, Any]] = []
+        errors: list[dict[str, Any]] = []
+        try:
+            wiki_slug = sec.get("wiki_slug")
+            if wiki_slug:
+                wiki_doc = mcp_client.call_tool("read_wiki_page", {"slug": wiki_slug})
+                if "error" not in wiki_doc:
+                    collected.append(
+                        {
+                            "section_id": sec["id"],
+                            "chunk_id": f"{sub_state['brand_code']}:wiki:{wiki_slug}",
+                            "title": wiki_doc["title"],
+                            "content": wiki_doc["content"],
+                            "exact_ids": wiki_doc.get("exact_ids", []),
+                            "near_miss_warnings": [],
+                        }
+                    )
 
-        wiki_slug = sec.get("wiki_slug")
-        if wiki_slug:
-            wiki_doc = mcp_client.call_tool("read_wiki_page", {"slug": wiki_slug})
-            if "error" not in wiki_doc:
+            search_res = mcp_client.call_tool(
+                "search_brand_facts",
+                {"query": sec.get("research_query") or sec.get("heading", ""), "top_k": 3},
+            )
+            diag = search_res.get("diagnostics", {})
+            diags.append({"section_id": sec["id"], **diag})
+            for hit in search_res.get("hits", []):
                 collected.append(
                     {
                         "section_id": sec["id"],
-                        "chunk_id": f"{sub_state['brand_code']}:wiki:{wiki_slug}",
-                        "title": wiki_doc["title"],
-                        "content": wiki_doc["content"],
-                        "exact_ids": wiki_doc.get("exact_ids", []),
-                        "near_miss_warnings": [],
+                        "chunk_id": hit["chunk_id"],
+                        "title": hit["title"],
+                        "content": hit["content"],
+                        "exact_ids": hit.get("exact_id_hits", []),
+                        "near_miss_warnings": diag.get("near_miss_warnings", []),
                     }
                 )
-
-        search_res = mcp_client.call_tool(
-            "search_brand_facts",
-            {"query": sec.get("research_query") or sec.get("heading", ""), "top_k": 3},
-        )
-        diag = search_res.get("diagnostics", {})
-        diags.append({"section_id": sec["id"], **diag})
-        for hit in search_res.get("hits", []):
-            collected.append(
-                {
-                    "section_id": sec["id"],
-                    "chunk_id": hit["chunk_id"],
-                    "title": hit["title"],
-                    "content": hit["content"],
-                    "exact_ids": hit.get("exact_id_hits", []),
-                    "near_miss_warnings": diag.get("near_miss_warnings", []),
-                }
-            )
-        return {"raw_evidence": collected, "retrieval_diagnostics": diags}
+        except Exception as exc:  # noqa: BLE001
+            errors.append({"section_id": sec["id"], "error": str(exc)})
+        return {"raw_evidence": collected, "retrieval_diagnostics": diags, "research_errors": errors}
 
     async def synthesize_evidence(state: WriterGraphState) -> dict[str, Any]:
         """Deduplicate parallel research results and assign deterministic E1..En citation IDs."""
         seen: set[str] = set()
         deduped: list[dict[str, Any]] = []
-        for item in state.get("raw_evidence", []):
+        for item in sorted(state.get("raw_evidence", []), key=lambda item: (item.get("section_id", ""), item.get("chunk_id", ""))):
             cid = item["chunk_id"]
             if cid in seen:
                 continue
@@ -297,15 +307,52 @@ def build_writer_graph(
         )
         return {"draft_content": resp.content}
 
+    async def gap_researcher(state: WriterGraphState) -> dict[str, Any]:
+        queries = list(state.get("review_report", {}).get("missing_evidence_queries", []))
+        client = ScopedMCPToolClient(
+            tenant_id=state["tenant_id"],
+            brand_code=state["brand_code"],
+            allowed_tools=set(AGENT_TOOL_POLICY["gap_researcher"]),
+            store=kb_store,
+        )
+        evidence: list[dict[str, Any]] = []
+        diagnostics: list[dict[str, Any]] = []
+        errors: list[dict[str, Any]] = []
+        for query in queries:
+            try:
+                result = client.call_tool("search_brand_facts", {"query": query, "top_k": 3})
+                diag = result.get("diagnostics", {})
+                diagnostics.append({"query": query, **diag})
+                for hit in result.get("hits", []):
+                    evidence.append(
+                        {
+                            "section_id": "gap_research",
+                            "chunk_id": hit["chunk_id"],
+                            "title": hit["title"],
+                            "content": hit["content"],
+                            "exact_ids": hit.get("exact_id_hits", []),
+                            "near_miss_warnings": diag.get("near_miss_warnings", []),
+                        }
+                    )
+            except Exception as exc:  # noqa: BLE001
+                errors.append({"section_id": "gap_research", "query": query, "error": str(exc)})
+        return {
+            "raw_evidence": evidence,
+            "retrieval_diagnostics": diagnostics,
+            "research_errors": errors,
+            "gap_research_count": int(state.get("gap_research_count", 0)) + 1,
+        }
+
     async def fact_checker(state: WriterGraphState) -> dict[str, Any]:
         """Independent Reviewer & Redline Guard combining deterministic regex + LLM audit."""
         mcp_client = ScopedMCPToolClient(
             tenant_id=state["tenant_id"],
             brand_code=state["brand_code"],
+            allowed_tools=set(AGENT_TOOL_POLICY["fact_checker"]),
             store=kb_store,
         )
         draft = state.get("draft_content", "")
-        deterministic_redlines = mcp_client.access.check_redlines(draft)
+        deterministic_redlines = mcp_client.call_tool("check_redlines", {"draft": draft})
 
         route = settings.resolve_route("reviewer")
         system_prompt = (
@@ -316,16 +363,17 @@ def build_writer_graph(
             '"revision_instructions": [...], "summary": "..."}'
         )
         user_prompt = (
-            f"品牌：{state['brand_name']} ({state['brand_code']})\n"
+            f"边界：{json.dumps(state.get('boundaries', {}), ensure_ascii=False)}\n"
             f"确定性红线命中：{json.dumps(deterministic_redlines, ensure_ascii=False)}\n"
             f"证据清单：{json.dumps(state.get('evidence', []), ensure_ascii=False)}\n\n"
+            f"目标字数：{state.get('outline', {}).get('target_words', 1200)}\n"
             f"待审草稿：\n{draft}"
         )
-        resp = await llm.complete(
+        validated_model, resp = await llm.complete_structured(
             route=route,
             system_prompt=system_prompt,
             user_prompt=user_prompt,
-            json_mode=True,
+            schema_cls=ReviewReport,
             mock_context={
                 "kind": "reviewer",
                 "brand_code": state["brand_code"],
@@ -346,7 +394,7 @@ def build_writer_graph(
             cache_read_tokens=resp.cache_read_tokens,
         )
 
-        report_dict = _parse_json_object(resp.content)
+        report_dict = validated_model.model_dump()
         # Hard invariant: deterministic redline hits ALWAYS force passed=False even if an LLM overlooks them
         if deterministic_redlines:
             report_dict["passed"] = False
@@ -360,21 +408,72 @@ def build_writer_graph(
         history = list(state.get("review_history", []))
         history.append({"round": rev, **validated})
         next_rev = rev if validated["passed"] else rev + 1
+        max_revs = int(state.get("max_revisions", settings.max_revisions))
+
+        # Compute routing decision & termination_reason INSIDE the node so LangGraph
+        # persists them reliably in checkpointed state (edge routers must stay pure).
+        termination_reason = ""
+        if validated["passed"]:
+            termination_reason = "passed"
+        elif len(history) >= 2:
+            latest, previous = history[-1], history[-2]
+            latest_issues = len(latest.get("redline_violations", [])) + len(latest.get("unsupported_claims", []))
+            previous_issues = len(previous.get("redline_violations", [])) + len(previous.get("unsupported_claims", []))
+            if latest.get("score", 0) <= previous.get("score", 0) and latest_issues >= previous_issues:
+                termination_reason = "stagnation_detected"
+
+        if not termination_reason and not validated["passed"]:
+            usage = db.get_task_usage(state["task_id"])
+            if float(usage.get("cost_cny", 0)) >= float(state.get("max_cost_cny", 2.0)):
+                termination_reason = "budget_exceeded"
+            elif validated.get("missing_evidence_queries") and int(state.get("gap_research_count", 0)) < 1:
+                termination_reason = ""  # will route to gap_researcher
+            elif next_rev > max_revs:
+                termination_reason = "max_revisions"
+
+        validated["termination_reason"] = termination_reason
+        history[-1]["termination_reason"] = termination_reason
 
         return {
             "review_report": validated,
             "review_history": history,
             "revision_count": next_rev,
+            "termination_reason": termination_reason,
         }
 
     def route_after_review(state: WriterGraphState) -> str:
+        """Pure conditional edge router reading persisted decision fields from state."""
         report = state.get("review_report", {})
-        max_revs = int(state.get("max_revisions", settings.max_revisions))
-        if report.get("passed"):
+        reason = state.get("termination_reason") or report.get("termination_reason", "")
+        if reason in {"passed", "stagnation_detected", "budget_exceeded", "max_revisions"}:
+            db.record_trace(
+                task_id=state["task_id"],
+                node_name="route_after_review",
+                agent_role="router",
+                status="completed",
+                latency_ms=0,
+                route_decision=reason,
+            )
             return "finalize"
-        if int(state.get("revision_count", 0)) <= max_revs:
-            return "writer"
-        return "finalize"
+        if report.get("missing_evidence_queries") and int(state.get("gap_research_count", 0)) < 1:
+            db.record_trace(
+                task_id=state["task_id"],
+                node_name="route_after_review",
+                agent_role="router",
+                status="completed",
+                latency_ms=0,
+                route_decision="gap_research",
+            )
+            return "gap_researcher"
+        db.record_trace(
+            task_id=state["task_id"],
+            node_name="route_after_review",
+            agent_role="router",
+            status="completed",
+            latency_ms=0,
+            route_decision="revise",
+        )
+        return "writer"
 
     async def finalize(state: WriterGraphState) -> dict[str, Any]:
         draft_content = state.get("draft_content", "")
@@ -383,6 +482,7 @@ def build_writer_graph(
             f"{state['brand_name']} 成稿",
         )
         review = state.get("review_report", {})
+        review["termination_reason"] = state.get("termination_reason") or review.get("termination_reason", "")
         evidence = state.get("evidence", [])
 
         saved = db.save_draft(
@@ -415,15 +515,41 @@ def build_writer_graph(
             "usage_summary": usage,
         }
 
+    def traced_node(node_name: str, agent_role: str, node_fn: Any):
+        async def wrapped(node_state: Any) -> dict[str, Any]:
+            started = time.perf_counter()
+            task_id = node_state.get("task_id", "") if isinstance(node_state, dict) else ""
+            status = "completed"
+            output: dict[str, Any] = {}
+            try:
+                output = await node_fn(node_state)
+                return output
+            except Exception as exc:
+                status = "paused_hitl" if type(exc).__name__ == "GraphInterrupt" else "failed"
+                raise
+            finally:
+                db.record_trace(
+                    task_id=task_id,
+                    node_name=node_name,
+                    agent_role=agent_role,
+                    status=status,
+                    latency_ms=(time.perf_counter() - started) * 1000,
+                    input_summary=json.dumps({k: node_state.get(k) for k in ("revision_count", "gap_research_count") if isinstance(node_state, dict) and k in node_state}, ensure_ascii=False),
+                    output_summary=json.dumps({k: output.get(k) for k in ("review_report", "termination_reason", "research_errors") if k in output}, ensure_ascii=False),
+                )
+
+        return wrapped
+
     builder = StateGraph(WriterGraphState)
-    builder.add_node("load_context", load_context)
-    builder.add_node("planner", planner)
-    builder.add_node("human_review_outline", human_review_outline)
-    builder.add_node("section_researcher", section_researcher)
-    builder.add_node("synthesize_evidence", synthesize_evidence)
-    builder.add_node("writer", writer)
-    builder.add_node("fact_checker", fact_checker)
-    builder.add_node("finalize", finalize)
+    builder.add_node("load_context", traced_node("load_context", "context", load_context))
+    builder.add_node("planner", traced_node("planner", "planner", planner))
+    builder.add_node("human_review_outline", traced_node("human_review_outline", "planner", human_review_outline))
+    builder.add_node("section_researcher", traced_node("section_researcher", "section_researcher", section_researcher))
+    builder.add_node("gap_researcher", traced_node("gap_researcher", "gap_researcher", gap_researcher))
+    builder.add_node("synthesize_evidence", traced_node("synthesize_evidence", "research", synthesize_evidence))
+    builder.add_node("writer", traced_node("writer", "writer", writer))
+    builder.add_node("fact_checker", traced_node("fact_checker", "fact_checker", fact_checker))
+    builder.add_node("finalize", traced_node("finalize", "finalize", finalize))
 
     builder.add_edge(START, "load_context")
     builder.add_edge("load_context", "planner")
@@ -435,8 +561,9 @@ def build_writer_graph(
     builder.add_conditional_edges(
         "fact_checker",
         route_after_review,
-        {"writer": "writer", "finalize": "finalize"},
+        {"writer": "writer", "gap_researcher": "gap_researcher", "finalize": "finalize"},
     )
+    builder.add_edge("gap_researcher", "synthesize_evidence")
     builder.add_edge("finalize", END)
 
     return builder.compile(checkpointer=checkpointer)
@@ -473,6 +600,7 @@ async def run_v2_start(
     user_request: str,
     require_human_approval: bool = True,
     max_revisions: int | None = None,
+    max_cost_cny: float = 2.0,
     db: AppDatabase | None = None,
     llm: LLMGateway | None = None,
     kb_store: KnowledgeBaseStore | None = None,
@@ -489,8 +617,11 @@ async def run_v2_start(
         "user_request": user_request,
         "require_human_approval": require_human_approval,
         "max_revisions": settings.max_revisions if max_revisions is None else max_revisions,
+        "max_cost_cny": max_cost_cny,
+        "gap_research_count": 0,
         "raw_evidence": [],
         "retrieval_diagnostics": [],
+        "research_errors": [],
     }
     return await _stream_graph(
         input_or_cmd=initial_state,
@@ -542,6 +673,7 @@ async def _stream_graph(
     checkpoint_db_path: Path | None,
     on_event: Any,
 ) -> dict[str, Any]:
+    db = db or default_db
     async with open_writer_graph(
         db=db,
         llm=llm,
@@ -581,6 +713,8 @@ async def _stream_graph(
             "evidence": values.get("evidence", []),
             "memory_extract_result": values.get("memory_extract_result"),
             "usage_summary": values.get("usage_summary"),
+            "termination_reason": values.get("termination_reason") or (values.get("review_report") or {}).get("termination_reason", ""),
+            "traces": db.list_traces(values.get("task_id", config["configurable"]["thread_id"])),
         }
 
 

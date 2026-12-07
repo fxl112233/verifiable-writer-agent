@@ -211,6 +211,7 @@ async function loadMemories() {
         <div class="memory-card ${m.status === 'superseded' ? 'superseded' : ''}">
           <div style="display:flex;justify-content:space-between;gap:6px;margin-bottom:4px;">
             <span class="badge badge-indigo">${escapeHtml(m.category_label)} · ${escapeHtml(m.source)}</span>
+            <span class="badge ${m.memory_tier === 'core' ? 'badge-ok' : 'badge-muted'}">${m.memory_tier === 'core' ? 'Core' : 'Archival'}</span>
             <span class="badge ${badgeCls}">${statusText}</span>
           </div>
           <div>${escapeHtml(m.content)}</div>
@@ -284,6 +285,7 @@ async function loadTaskDetail(taskId) {
       review_history: [review],
       evidence,
       usage_summary: data.usage,
+      traces: data.traces || [],
     });
   }
   await loadTasks();
@@ -311,6 +313,7 @@ function renderCompletion(payload) {
   const history = payload.review_history || [];
   const evidence = payload.evidence || [];
   const usage = payload.usage_summary || {};
+  const traces = payload.traces || [];
 
   state.currentDraftMarkdown = draft.content || '';
   $('draftHeading').textContent = draft.title || '成稿结果';
@@ -349,6 +352,7 @@ function renderCompletion(payload) {
     </div>
     <div class="muted" style="margin-top:4px;">${escapeHtml(review.summary || '')}</div>
     ${histHtml}
+    ${traces.length ? `<div class="muted" style="margin-top:8px;"><strong>Agent traces</strong><br />${traces.map((t) => `${escapeHtml(t.node_name)} · ${Number(t.latency_ms || 0).toFixed(1)} ms${t.route_decision ? ` · ${escapeHtml(t.route_decision)}` : ''}`).join('<br />')}</div>` : ''}
   `;
 
   $('evidenceList').innerHTML = evidence

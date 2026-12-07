@@ -74,6 +74,7 @@ class ScopedMCPToolClient:
         tenant_id: str,
         brand_code: str,
         allowed_brands: set[str] | None = None,
+        allowed_tools: set[str] | None = None,
         store: KnowledgeBaseStore | None = None,
     ) -> None:
         self.access = ScopedKnowledgeAccess(
@@ -82,9 +83,12 @@ class ScopedMCPToolClient:
             bound_brand_code=brand_code,
             allowed_brands=allowed_brands,
         )
+        self.allowed_tools = set(allowed_tools) if allowed_tools is not None else None
         self.call_log: list[dict[str, Any]] = []
 
     def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+        if self.allowed_tools is not None and name not in self.allowed_tools:
+            raise PermissionError(f"Tool '{name}' is not allowed for this agent")
         args = dict(arguments or {})
         requested_brand = args.pop("brand_code", None) or args.pop("customer_code", None)
 
@@ -103,6 +107,8 @@ class ScopedMCPToolClient:
                 top_k=int(args.get("top_k", 5)),
                 requested_brand=requested_brand,
             )
+        elif name == "check_redlines":
+            result = self.access.check_redlines(str(args.get("draft", "")))
         else:
             raise ValueError(f"Unknown MCP tool: {name}")
 

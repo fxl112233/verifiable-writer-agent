@@ -84,7 +84,25 @@ CREATE TABLE IF NOT EXISTS memories (
     is_deleted INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
+    memory_tier TEXT NOT NULL DEFAULT 'archival',
+    importance REAL NOT NULL DEFAULT 0.7,
+    valid_from TEXT,
+    valid_until TEXT,
+    last_recalled_at TEXT,
     UNIQUE(tenant_id, brand_code, norm)
+);
+
+CREATE TABLE IF NOT EXISTS agent_traces (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    node_name TEXT NOT NULL,
+    agent_role TEXT NOT NULL,
+    status TEXT NOT NULL,
+    latency_ms REAL NOT NULL DEFAULT 0,
+    route_decision TEXT,
+    input_summary TEXT,
+    output_summary TEXT,
+    created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS memory_scans (
@@ -130,6 +148,7 @@ CREATE INDEX IF NOT EXISTS ix_tasks_scope ON tasks(tenant_id, brand_code, is_del
 CREATE INDEX IF NOT EXISTS ix_messages_task ON messages(task_id, id);
 CREATE INDEX IF NOT EXISTS ix_memories_scope ON memories(tenant_id, brand_code, is_deleted, status, updated_at);
 CREATE INDEX IF NOT EXISTS ix_usage_task ON usage_records(task_id, id);
+CREATE INDEX IF NOT EXISTS ix_traces_task ON agent_traces(task_id, id);
 """
 
 
@@ -158,6 +177,18 @@ class AppDatabase:
     def _init_schema(self) -> None:
         with self._lock, self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(memories)").fetchall()}
+            migrations = {
+                "memory_tier": "TEXT NOT NULL DEFAULT 'archival'",
+                "importance": "REAL NOT NULL DEFAULT 0.7",
+                "valid_from": "TEXT",
+                "valid_until": "TEXT",
+                "last_recalled_at": "TEXT",
+            }
+            for name, definition in migrations.items():
+                if name not in columns:
+                    conn.execute(f"ALTER TABLE memories ADD COLUMN {name} {definition}")
+            conn.execute("UPDATE memories SET valid_from = created_at WHERE valid_from IS NULL")
 
     def _seed_default_pricing(self) -> None:
         with self._lock, self._connect() as conn:
@@ -495,6 +526,39 @@ class AppDatabase:
                 (task_id,),
             ).fetchall()
         return aggregate_node_usage([dict(r) for r in rows])
+
+    def record_trace(
+        self,
+        *,
+        task_id: str,
+        node_name: str,
+        agent_role: str,
+        status: str,
+        latency_ms: float,
+        route_decision: str = "",
+        input_summary: str = "",
+        output_summary: str = "",
+    ) -> dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO agent_traces
+                (task_id, node_name, agent_role, status, latency_ms, route_decision,
+                 input_summary, output_summary, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (task_id, node_name, agent_role, status, float(latency_ms), route_decision,
+                 input_summary, output_summary, utc_now()),
+            )
+            row = conn.execute("SELECT * FROM agent_traces WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return dict(row)
+
+    def list_traces(self, task_id: str) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM agent_traces WHERE task_id = ? ORDER BY id ASC", (task_id,)
+            ).fetchall()
+            return [dict(row) for row in rows]
 
 
 default_db = AppDatabase()
