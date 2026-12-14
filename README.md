@@ -53,11 +53,15 @@ flowchart TD
   - 远程模式：内置 Streamable HTTP JSON-RPC 2.0 适配器（[remote_client.py](src/writer_agent/mcp_kb/remote_client.py)），支持自动识别 `standard` 与 `doc2geo` 双协议、自动维护 `Mcp-Session-Id`，并在网络层前**硬编码阻断所有写/删工具**；
   - **服务端强制作用域绑定（Anti-Override Scope Guard）**：模型试图通过参数改写 `brand_code` 跨品牌查询时直接抛 `PermissionError` 拦截；
   - **精确编号防误引（Retrieval Guard）**：识别证书/SKU/SLA 编号（如 `ISO-27001-NC-2026`、`SOC2-T2-2026-8841`、`SLA-99.95%`、`SC10631011500921`），对精确命中加权、对同前缀近邻编号输出诊断告警。
-- **生产级多 Agent 护栏（6 大经典坑全拦截）**：
+- **生产级多 Agent Harness & Runtime（8 大核心护栏全代码级落地）**：
   - **按角色最小权限工具白名单（`AGENT_TOOL_POLICY`）**：`Planner`/`Writer` 零工具、`Researcher` 只读绑定品牌、`gap_researcher` 仅限 `search_brand_facts`、`Fact-Checker` 仅限红线核验并执行独立盲审；
-  - **双轨回环路由 + 防振荡双熔断**：缺证据走 `gap_researcher -> synthesize_evidence -> writer` 补查，红线/风格走 `writer` 定点修订；同时内置**停滞熔断（`stagnation_detected`）**与**预算熔断（`budget_exceeded`）**杜绝无限死循环烧钱；
-  - **并行容错与确定性引用合并**：单个 `Send()` 分节取证异常隔离到 `research_errors` 不拖垮兄弟分支，合并前按 `(section_id, chunk_id)` 确定性排序，杜绝引用号 `[E1]` 乱序漂移；
-  - **结构化输出校验重试（`complete_structured`）**与 **全链路节点 Trace 账本（`agent_traces`）**。
+  - **反幻觉虚假完成硬核验（[`verifiers.py`](src/writer_agent/agents/verifiers.py)）**：`fact_checker` 同时执行正则红线硬一票否决与 `[E#]` 引用锚点存在性代码核验——即便审校 LLM 幻觉输出 `passed: true`，只要出现伪造引用（如 `[E99]`）或正文零引用，Runtime 强制覆写 `passed = False` 打回修订；
+  - **双轨回环 + 防振荡双熔断 + Best-Draft 最高分回滚**：缺证据走 `gap_researcher -> synthesize_evidence -> writer` 补查；内置**停滞熔断（`stagnation_detected`）**与**预算熔断（`budget_exceeded`）**；若熔断前末轮修订退化，自动回滚交付历史审稿最高分快照（`rolled_back_to_best=True`）；
+  - **工具调用去重缓存 + 退避重试（[`dedup.py`](src/writer_agent/mcp_kb/dedup.py) & [`remote_client.py`](src/writer_agent/mcp_kb/remote_client.py)）**：基于 `(scope, tool, canonical_json_hash)` 的任务级 `ToolCallDedupCache` 与防死循环熔断器 `ToolLoopGuardError`；远程 MCP 仅对 `429/502/503/504`/超时做有界指数退避重试，对 `401/403` 立即 Fail-Fast；
+  - **KV Prefix Caching 友好 Prompt 分层**：`build_writer_prompts` 将品牌静态规则、红线与 `Core Memory` 严格锁定在 byte-for-byte 不变的 System Prefix（暴露 `static_prefix_hash` 观测），动态 `Archival Memory`、大纲与证据全放 User 尾部，保住高前缀缓存命中率；
+  - **海量工具渐进式披露 & Tool RAG 路由（[`tool_router.py`](src/writer_agent/mcp_kb/tool_router.py)）**：面向 60+ 外部工具场景，先注入轻量静态工具目录索引与 2 个元工具（`search_tools` / `load_tool_schemas`），按意图检索 Top-K 候选并懒加载目标 Schema（同步阻断非只读/越权工具），实测上下文 Schema 体积压降 **65%–80%+**；
+  - **Structure-Aware 本地切分（[`store.py`](src/writer_agent/mcp_kb/store.py)）**：支持标题路径面包屑、长表 8 行拆块复写表头、竞品 PK 隔离与句界切分；
+  - **并行容错、结构化自愈重试与全链路 Trace 账本**：单个 `Send()` 分节取证异常隔离到 `research_errors` 不拖垮兄弟分支，合并按 `(section_id, chunk_id)` 确定性排序，全链路落库 `agent_traces`。
 - **分层双时态长期记忆（融合 Mem0 + Letta/MemGPT + Zep/Graphiti 精华）**：
   - **Letta/MemGPT 分层**：`Core Memory`（约束/画像/固定口径，600 字预算常驻 Prompt）+ `Archival Recall`（结构/语气/习惯，按 `0.55×相关性 + 0.25×重要性 + 0.20×时间衰减` 动态召回，700 字预算）；
   - **Mem0 整合动作**：只读用户消息，输出 `ADD / UPDATE / INVALIDATE / NOOP`，并通过召回反馈循环自动累加 `hits` 与 `last_recalled_at`；
@@ -106,11 +110,11 @@ python -m writer_agent.mcp_kb.server --tenant demo_tenant --brand nebula_cloud
 
 ## 5. 测试与 A/B Eval 评测结果
 
-### 运行全量自动化测试（24/24）
+### 运行全量自动化测试（31/31）
 ```bash
 pytest -v
 ```
-覆盖：精确编号防误引、跨品牌越权拦截、MCP 2.x 工具注册、可插拔只读 Remote MCP 适配器（离线 `MockTransport` 双协议与写工具阻断）、按角色工具 RBAC、停滞熔断、预算熔断、双轨 `gap_researcher` 补查、并行局部故障隔离与确定性合并、结构化输出重试与富对象归一化、全链路 `agent_traces`、分层双时态记忆（Core/Archival 相关性召回 + `valid_from/valid_until` + `NOOP` + 软删墓碑键释放）、`Decimal` 价格版本快照、LangGraph HITL 断点恢复与 FastAPI SSE 全链路。
+覆盖：Structure-Aware 长表 8 行复表头切分与竞品 PK 隔离、精确编号防误引、跨品牌越权拦截、MCP 2.x 工具注册、可插拔只读 Remote MCP 适配器（指数退避重试 / 401 Fail-Fast / 写工具阻断）、`ToolCallDedupCache` 去重与 `ToolLoopGuardError` 死循环拦截、海量工具渐进式披露与 Tool RAG 懒加载（61 工具上下文降本）、按角色工具 RBAC、反幻觉虚假完成 `[E#]` 引用代码硬核验、Best-Draft 最高分回滚、Prefix Caching 静态前缀一致性、停滞/预算双熔断、双轨 `gap_researcher` 补查、分层双时态记忆、`Decimal` 价格版本快照、LangGraph HITL 断点恢复与 FastAPI SSE 全链路。
 
 ### 运行 12 项 v1 vs v2 A/B 基准评测
 ```bash
@@ -137,11 +141,11 @@ verifiable-writer-agent/
 │   ├── db.py                      # SQLite 持久化（任务/消息/草稿/记忆/价格版本/节点用量）
 │   ├── pricing.py                 # Decimal 价格版本快照与成本聚合
 │   ├── llm.py                     # OpenAI 兼容异步网关 + 高保真离线 Mock 引擎
-│   ├── mcp_kb/                    # MCP 知识库服务端 + 精确编号 Retrieval Guard + Scope Guard
-│   ├── memory/                    # 语义冲突覆盖长期记忆（ADD / UPDATE / INVALIDATE）
-│   ├── agents/                    # v1 ReAct 基线 + v2 LangGraph StateGraph
+│   ├── mcp_kb/                    # MCP 服务端 + 结构化切分 + 去重缓存 + Tool RAG 懒加载 + Remote 适配器
+│   ├── memory/                    # 分层双时态长期记忆（Core/Archival + ADD/UPDATE/INVALIDATE）
+│   ├── agents/                    # v1 ReAct 基线 + v2 LangGraph StateGraph + 反虚假完成校验器
 │   └── api/                       # FastAPI SSE、HITL 恢复、记忆 CRUD 与评测接口
 ├── frontend/                      # 零构建现代暗色 Web Studio 演示前端
 ├── eval/                          # 12 项基准与对抗样本评测集及自动报告生成器
-└── tests/                         # 6 组核心单元与端到端集成测试
+└── tests/                         # 9 组核心单元与端到端集成测试（31 tests）
 ```

@@ -10,12 +10,16 @@ from __future__ import annotations
 import json
 import re
 import threading
-from typing import Any
+import time
+from typing import Any, Callable
 
 import httpx
 
 from writer_agent.config import settings
+from writer_agent.mcp_kb.dedup import ToolCallDedupCache, canonical_tool_key
 from writer_agent.mcp_kb.retrieval_guard import extract_exact_ids
+
+RETRYABLE_HTTP_STATUS = frozenset({429, 502, 503, 504})
 
 
 REMOTE_READONLY_TOOLS = frozenset(
@@ -64,15 +68,22 @@ class RemoteMCPTransport:
         api_key: str = "",
         timeout: float = 30.0,
         http_client: httpx.Client | None = None,
+        max_retries: int = 2,
+        backoff_base_s: float = 0.15,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self.url = url
         self.api_key = api_key
         self.timeout = timeout
         self.http_client = http_client or httpx.Client(timeout=timeout, trust_env=False)
+        self.max_retries = max(0, int(max_retries))
+        self.backoff_base_s = max(0.0, float(backoff_base_s))
+        self._sleep = sleep_fn
         self._session_id: str | None = None
         self._request_id = 0
         self._initialized = False
         self._lock = threading.RLock()
+        self.retry_count = 0
 
     @property
     def session_id(self) -> str | None:
@@ -127,8 +138,25 @@ class RemoteMCPTransport:
         return value if isinstance(value, dict) else None
 
     def _post(self, payload: dict[str, Any], request_id: int | None) -> dict[str, Any] | None:
-        response = self.http_client.post(self.url, headers=self._headers(), json=payload)
-        return self._parse_response(response, request_id)
+        """Send JSON-RPC POST with bounded exponential backoff strictly for transient errors."""
+        last_exc: Exception | None = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                response = self.http_client.post(self.url, headers=self._headers(), json=payload)
+                if response.status_code in RETRYABLE_HTTP_STATUS and attempt < self.max_retries:
+                    self.retry_count += 1
+                    self._sleep(self.backoff_base_s * (2**attempt))
+                    continue
+                return self._parse_response(response, request_id)
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last_exc = exc
+                if attempt >= self.max_retries:
+                    raise
+                self.retry_count += 1
+                self._sleep(self.backoff_base_s * (2**attempt))
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("Remote MCP POST failed unexpectedly")
 
     def _ensure_initialized(self) -> None:
         if self._initialized:
@@ -313,11 +341,15 @@ class RemoteScopedMCPToolClient:
         brand_code: str,
         store: RemoteMCPKnowledgeStore,
         allowed_tools: set[str] | None = None,
+        dedup_cache: ToolCallDedupCache | None = None,
+        enable_dedup: bool = True,
     ) -> None:
         self.tenant_id = tenant_id
         self.bound_brand_code = brand_code
         self.store = store
         self.allowed_tools = set(allowed_tools) if allowed_tools is not None else None
+        self.enable_dedup = enable_dedup
+        self.dedup_cache = dedup_cache if dedup_cache is not None else (ToolCallDedupCache() if enable_dedup else None)
         self.access = _RemoteAccess(self)
         self.call_log: list[dict[str, Any]] = []
 
@@ -372,6 +404,22 @@ class RemoteScopedMCPToolClient:
             raise PermissionError(f"Tool '{name}' is not allowed for this agent")
         args = dict(arguments or {})
         self._assert_scope(args)
+
+        cache_key = None
+        if self.enable_dedup and self.dedup_cache is not None and name != "check_redlines":
+            cache_key = canonical_tool_key(
+                tenant_id=self.tenant_id,
+                brand_code=self.bound_brand_code,
+                tool_name=name,
+                arguments=args,
+            )
+            found, cached = self.dedup_cache.lookup(cache_key)
+            if found:
+                self.call_log.append(
+                    {"tool": name, "args": args, "brand_code": self.bound_brand_code, "cache_hit": True}
+                )
+                return cached
+
         if name == "check_redlines":
             result: Any = self.access.check_redlines(str(args.get("draft", "")))
         elif self.store.dialect == "doc2geo":
@@ -418,6 +466,10 @@ class RemoteScopedMCPToolClient:
             result = self._standard_call(remote_name, args)
             if name == "list_wiki_pages" and isinstance(result, list):
                 result = {"pages": result}
-        self.call_log.append({"tool": name, "args": args, "brand_code": self.bound_brand_code})
+        if cache_key is not None and self.dedup_cache is not None:
+            self.dedup_cache.store(cache_key, result)
+        self.call_log.append(
+            {"tool": name, "args": args, "brand_code": self.bound_brand_code, "cache_hit": False}
+        )
         return result
 

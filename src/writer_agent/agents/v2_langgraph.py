@@ -36,9 +36,15 @@ from writer_agent.agents.schemas import (
     SectionResearchInput,
     WriterGraphState,
 )
+from writer_agent.agents.verifiers import (
+    build_writer_prompts,
+    is_review_better,
+    verify_citations_and_anchors,
+)
 from writer_agent.config import settings
 from writer_agent.db import AppDatabase, default_db
 from writer_agent.llm import LLMGateway, default_llm
+from writer_agent.mcp_kb.dedup import ToolCallDedupCache
 from writer_agent.mcp_kb.server import get_default_kb_store, make_tool_client
 from writer_agent.mcp_kb.store import KnowledgeBaseStore
 from writer_agent.memory.service import SemanticMemoryService, default_memory_service
@@ -67,12 +73,21 @@ def build_writer_graph(
     llm = llm or default_llm
     kb_store = kb_store or get_default_kb_store()
     memory_service = memory_service or default_memory_service
+    task_dedup_caches: dict[str, ToolCallDedupCache] = {}
+
+    def _dedup_for(task_id: str) -> ToolCallDedupCache:
+        cache = task_dedup_caches.get(task_id)
+        if cache is None:
+            cache = ToolCallDedupCache()
+            task_dedup_caches[task_id] = cache
+        return cache
 
     async def load_context(state: WriterGraphState) -> dict[str, Any]:
         mcp_client = make_tool_client(
             tenant_id=state["tenant_id"],
             brand_code=state["brand_code"],
             store=kb_store,
+            dedup_cache=_dedup_for(state["task_id"]),
         )
         boundaries = mcp_client.call_tool("get_brand_boundaries")
         wiki_res = mcp_client.call_tool("list_wiki_pages")
@@ -87,6 +102,8 @@ def build_writer_graph(
             "boundaries": boundaries,
             "wiki_index": wiki_res.get("pages", []),
             "memory_block": memory_block,
+            "core_memory_block": memory_trace.get("core_block", ""),
+            "archival_memory_block": memory_trace.get("archival_block", ""),
             "active_memories": active_memories,
             "revision_count": 0,
             "review_history": [],
@@ -191,6 +208,7 @@ def build_writer_graph(
             brand_code=sub_state["brand_code"],
             allowed_tools=set(AGENT_TOOL_POLICY["section_researcher"]),
             store=kb_store,
+            dedup_cache=_dedup_for(sub_state["task_id"]),
         )
         collected: list[dict[str, Any]] = []
         diags: list[dict[str, Any]] = []
@@ -262,30 +280,18 @@ def build_writer_graph(
         rev = int(state.get("revision_count", 0))
         review_feedback = state.get("review_report") if rev > 0 else None
 
-        system_prompt = (
-            f"你是面向 {state['brand_name']} 的资深可核验写作 Agent（Writer）。\n"
-            f"目标文风：{state['boundaries'].get('tone', '')}\n"
-            "硬性原则：\n"
-            "1. 正文所有关键事实、参数、价格、证书编号、案例必须严格依据提供的证据列表，并在句末用 [E1]、[E2] 标明出处；\n"
-            "2. 资料缺失的型号或参数一律注明“知识库未载明/建议向官方核实”，严禁编造；\n"
-            "3. 严格遵守品牌合规红线；客户落地案例须明确标注“客户落地案例”。\n"
-            f"{state.get('memory_block', '')}"
-        )
-        evidence_text = json.dumps(state.get("evidence", []), ensure_ascii=False, indent=2)
-        revision_block = ""
-        if review_feedback and review_feedback.get("revision_instructions"):
-            revision_block = (
-                f"\n\n【第 {rev} 轮审校打回修改指令（必须逐条修复）】\n"
-                + "\n".join(f"- {ins}" for ins in review_feedback["revision_instructions"])
-                + f"\n\n【上一版待修订草稿】\n{state.get('draft_content', '')}"
-            )
-        human_notes = f"\n\n【人工大纲确认补充要求】\n{state['human_notes']}" if state.get("human_notes") else ""
-
-        user_prompt = (
-            f"用户原始需求：{state['user_request']}{human_notes}\n\n"
-            f"已确认大纲：{json.dumps(state.get('outline', {}), ensure_ascii=False, indent=2)}\n\n"
-            f"可核验证据清单：\n{evidence_text}"
-            f"{revision_block}"
+        system_prompt, user_prompt, prefix_hash = build_writer_prompts(
+            brand_name=state["brand_name"],
+            boundaries=state.get("boundaries", {}),
+            core_memory_block=state.get("core_memory_block", ""),
+            archival_memory_block=state.get("archival_memory_block", ""),
+            user_request=state["user_request"],
+            human_notes=state.get("human_notes", ""),
+            outline=state.get("outline", {}),
+            evidence=state.get("evidence", []),
+            revision_count=rev,
+            review_feedback=review_feedback,
+            previous_draft=state.get("draft_content", ""),
         )
         resp = await llm.complete(
             route=route,
@@ -313,7 +319,7 @@ def build_writer_graph(
             completion_tokens=resp.completion_tokens,
             cache_read_tokens=resp.cache_read_tokens,
         )
-        return {"draft_content": resp.content}
+        return {"draft_content": resp.content, "static_prefix_hash": prefix_hash}
 
     async def gap_researcher(state: WriterGraphState) -> dict[str, Any]:
         queries = list(state.get("review_report", {}).get("missing_evidence_queries", []))
@@ -322,6 +328,7 @@ def build_writer_graph(
             brand_code=state["brand_code"],
             allowed_tools=set(AGENT_TOOL_POLICY["gap_researcher"]),
             store=kb_store,
+            dedup_cache=_dedup_for(state["task_id"]),
         )
         evidence: list[dict[str, Any]] = []
         diagnostics: list[dict[str, Any]] = []
@@ -403,7 +410,7 @@ def build_writer_graph(
         )
 
         report_dict = validated_model.model_dump()
-        # Hard invariant: deterministic redline hits ALWAYS force passed=False even if an LLM overlooks them
+        # Hard invariant #1: deterministic redline hits ALWAYS force passed=False even if an LLM overlooks them
         if deterministic_redlines:
             report_dict["passed"] = False
             report_dict["redline_violations"] = deterministic_redlines
@@ -412,11 +419,32 @@ def build_writer_graph(
                 if msg not in report_dict.get("revision_instructions", []):
                     report_dict.setdefault("revision_instructions", []).append(msg)
 
+        # Hard invariant #2 (Anti-False-Completion): deterministically verify inline `[E#]` citation anchors
+        citation_check = verify_citations_and_anchors(draft, state.get("evidence", []))
+        report_dict["citation_verification"] = citation_check
+        report_dict["citation_count"] = int(citation_check.get("total_mentions", 0))
+        if not citation_check["passed"]:
+            report_dict["passed"] = False
+            for issue in citation_check["issues"]:
+                if issue not in report_dict.get("unsupported_claims", []):
+                    report_dict.setdefault("unsupported_claims", []).append(issue)
+                if issue not in report_dict.get("revision_instructions", []):
+                    report_dict.setdefault("revision_instructions", []).append(issue)
+
         validated = ReviewReport.model_validate(report_dict).model_dump()
         history = list(state.get("review_history", []))
         history.append({"round": rev, **validated})
         next_rev = rev if validated["passed"] else rev + 1
         max_revs = int(state.get("max_revisions", settings.max_revisions))
+
+        # Track Best-Draft snapshot across rounds so circuit breakers can roll back regressions
+        best_draft = state.get("best_draft_content", "")
+        best_review = state.get("best_review_report")
+        best_round = int(state.get("best_draft_round", rev))
+        if not best_draft or is_review_better(validated, best_review):
+            best_draft = draft
+            best_review = dict(validated)
+            best_round = rev
 
         # Compute routing decision & termination_reason INSIDE the node so LangGraph
         # persists them reliably in checkpointed state (edge routers must stay pure).
@@ -447,6 +475,9 @@ def build_writer_graph(
             "review_history": history,
             "revision_count": next_rev,
             "termination_reason": termination_reason,
+            "best_draft_content": best_draft,
+            "best_review_report": best_review,
+            "best_draft_round": best_round,
         }
 
     def route_after_review(state: WriterGraphState) -> str:
@@ -485,13 +516,33 @@ def build_writer_graph(
 
     async def finalize(state: WriterGraphState) -> dict[str, Any]:
         draft_content = state.get("draft_content", "")
+        review = dict(state.get("review_report", {}))
+        term_reason = state.get("termination_reason") or review.get("termination_reason", "")
+        review["termination_reason"] = term_reason
+
+        # Best-Draft Rollback Guard: if circuit breaker / max_revisions halted after a regression,
+        # automatically roll back to the highest-scoring historical draft snapshot.
+        best_draft = state.get("best_draft_content", "")
+        best_review = state.get("best_review_report")
+        if (
+            not review.get("passed")
+            and best_draft
+            and best_review
+            and is_review_better(best_review, review)
+        ):
+            draft_content = best_draft
+            rolled_review = dict(best_review)
+            rolled_review["termination_reason"] = term_reason
+            rolled_review["rolled_back_to_best"] = True
+            rolled_review["best_round"] = state.get("best_draft_round")
+            review = rolled_review
+
         title = state.get("outline", {}).get("title") or next(
             (ln[2:].strip() for ln in draft_content.splitlines() if ln.startswith("# ")),
             f"{state['brand_name']} 成稿",
         )
-        review = state.get("review_report", {})
-        review["termination_reason"] = state.get("termination_reason") or review.get("termination_reason", "")
         evidence = state.get("evidence", [])
+        dedup_stats = _dedup_for(state["task_id"]).stats()
 
         saved = db.save_draft(
             task_id=state["task_id"],
@@ -517,10 +568,14 @@ def build_writer_graph(
         )
         usage = db.get_task_usage(state["task_id"])
         db.update_task(state["task_id"], status="completed", title=title, review=review)
+        task_dedup_caches.pop(state["task_id"], None)
         return {
+            "draft_content": draft_content,
+            "review_report": review,
             "saved_draft": saved,
             "memory_extract_result": mem_res,
             "usage_summary": usage,
+            "tool_dedup_stats": dedup_stats,
         }
 
     def traced_node(node_name: str, agent_role: str, node_fn: Any):

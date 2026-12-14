@@ -81,6 +81,9 @@ class ReviewReport(BaseModel):
     summary: str = ""
     missing_evidence_queries: list[str] = Field(default_factory=list)
     termination_reason: str = ""
+    citation_verification: dict[str, Any] = Field(default_factory=dict)
+    rolled_back_to_best: bool = False
+    best_round: int | None = None
 
     @field_validator("unsupported_claims", "revision_instructions", "missing_evidence_queries", mode="before")
     @classmethod
@@ -127,7 +130,10 @@ class WriterGraphState(TypedDict, total=False):
     boundaries: dict[str, Any]
     wiki_index: list[dict[str, str]]
     memory_block: str
+    core_memory_block: str
+    archival_memory_block: str
     active_memories: list[dict[str, Any]]
+    static_prefix_hash: str
 
     # Planning & HITL
     outline: dict[str, Any]
@@ -145,6 +151,10 @@ class WriterGraphState(TypedDict, total=False):
     revision_count: int
     review_report: dict[str, Any]
     review_history: list[dict[str, Any]]
+    best_draft_content: str
+    best_review_report: dict[str, Any]
+    best_draft_round: int
+    tool_dedup_stats: dict[str, Any]
 
     # Final artifacts
     saved_draft: dict[str, Any]

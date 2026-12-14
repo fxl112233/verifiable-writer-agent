@@ -72,6 +72,10 @@ class KnowledgeChunk:
     title: str
     content: str
     exact_ids: tuple[str, ...] = ()
+    heading_path: str = ""
+    is_competitor_pk: bool = False
+    keywords: tuple[str, ...] = ()
+    synthetic_questions: tuple[str, ...] = ()
 
 
 @dataclass
@@ -94,13 +98,16 @@ def guarded_search(
     chunks: Sequence[KnowledgeChunk],
     *,
     top_k: int = 5,
+    exclude_competitor_pk: bool = False,
 ) -> RetrievalResult:
     """Rank chunks using BM25-style lexical scoring + Exact-ID Retrieval Guard."""
     query_tokens = tokenize(query)
     query_ids = extract_exact_ids(query)
     query_prefixes = {_id_prefix(i): i for i in query_ids}
 
-    if not chunks:
+    active_chunks = [c for c in chunks if not (exclude_competitor_pk and c.is_competitor_pk)]
+
+    if not active_chunks:
         return RetrievalResult(
             hits=[],
             diagnostics={
@@ -109,23 +116,29 @@ def guarded_search(
                 "missing_exact_ids": query_ids,
                 "near_miss_warnings": [],
                 "candidate_chunks": 0,
+                "excluded_competitor_pk": exclude_competitor_pk,
             },
         )
 
-    doc_tokens = [tokenize(f"{c.title}\n{c.content}") for c in chunks]
+    doc_tokens = [
+        tokenize(
+            f"{c.title}\n{c.content}\n{' '.join(c.keywords)}\n{' '.join(c.synthetic_questions)}"
+        )
+        for c in active_chunks
+    ]
     avg_len = sum(len(t) for t in doc_tokens) / max(1, len(doc_tokens))
     df: Counter[str] = Counter()
     for toks in doc_tokens:
         for tok in set(toks):
             df[tok] += 1
 
-    n_docs = len(chunks)
+    n_docs = len(active_chunks)
     k1, b = 1.4, 0.75
     scored: list[ScoredChunk] = []
     all_matched_ids: set[str] = set()
     near_miss_warnings: list[str] = []
 
-    for chunk, toks in zip(chunks, doc_tokens):
+    for chunk, toks in zip(active_chunks, doc_tokens):
         tf = Counter(toks)
         doc_len = max(1, len(toks))
         bm25 = 0.0
@@ -180,6 +193,7 @@ def guarded_search(
             "matched_exact_ids": sorted(all_matched_ids),
             "missing_exact_ids": missing_ids,
             "near_miss_warnings": near_miss_warnings,
-            "candidate_chunks": len(chunks),
+            "candidate_chunks": len(active_chunks),
+            "excluded_competitor_pk": exclude_competitor_pk,
         },
     )

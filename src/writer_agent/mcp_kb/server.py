@@ -19,6 +19,7 @@ except ModuleNotFoundError:  # mcp 1.x compatibility
     from mcp.server.fastmcp import FastMCP as _MCPServer
 
 from writer_agent.config import settings
+from writer_agent.mcp_kb.dedup import ToolCallDedupCache, canonical_tool_key
 from writer_agent.mcp_kb.remote_client import RemoteMCPKnowledgeStore, RemoteScopedMCPToolClient
 from writer_agent.mcp_kb.store import KnowledgeBaseStore, ScopedKnowledgeAccess, default_kb_store
 
@@ -78,6 +79,8 @@ class ScopedMCPToolClient:
         allowed_brands: set[str] | None = None,
         allowed_tools: set[str] | None = None,
         store: KnowledgeBaseStore | None = None,
+        dedup_cache: ToolCallDedupCache | None = None,
+        enable_dedup: bool = True,
     ) -> None:
         self.access = ScopedKnowledgeAccess(
             store or default_kb_store,
@@ -86,6 +89,8 @@ class ScopedMCPToolClient:
             allowed_brands=allowed_brands,
         )
         self.allowed_tools = set(allowed_tools) if allowed_tools is not None else None
+        self.enable_dedup = enable_dedup
+        self.dedup_cache = dedup_cache if dedup_cache is not None else (ToolCallDedupCache() if enable_dedup else None)
         self.call_log: list[dict[str, Any]] = []
 
     def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -93,6 +98,22 @@ class ScopedMCPToolClient:
             raise PermissionError(f"Tool '{name}' is not allowed for this agent")
         args = dict(arguments or {})
         requested_brand = args.pop("brand_code", None) or args.pop("customer_code", None)
+        self.access._assert_not_overridden(requested_brand)
+
+        cache_key = None
+        if self.enable_dedup and self.dedup_cache is not None and name != "check_redlines":
+            cache_key = canonical_tool_key(
+                tenant_id=self.access.tenant_id,
+                brand_code=self.access.bound_brand_code,
+                tool_name=name,
+                arguments=args,
+            )
+            found, cached = self.dedup_cache.lookup(cache_key)
+            if found:
+                self.call_log.append(
+                    {"tool": name, "args": args, "brand_code": self.access.bound_brand_code, "cache_hit": True}
+                )
+                return cached
 
         if name == "get_brand_boundaries":
             result = self.access.get_brand_boundaries(requested_brand=requested_brand)
@@ -114,7 +135,12 @@ class ScopedMCPToolClient:
         else:
             raise ValueError(f"Unknown MCP tool: {name}")
 
-        self.call_log.append({"tool": name, "args": args, "brand_code": self.access.bound_brand_code})
+        if cache_key is not None and self.dedup_cache is not None:
+            self.dedup_cache.store(cache_key, result)
+
+        self.call_log.append(
+            {"tool": name, "args": args, "brand_code": self.access.bound_brand_code, "cache_hit": False}
+        )
         return result
 
 
@@ -124,6 +150,7 @@ def make_tool_client(
     brand_code: str,
     allowed_tools: set[str] | None = None,
     store: Any = None,
+    dedup_cache: ToolCallDedupCache | None = None,
 ) -> ScopedMCPToolClient | RemoteScopedMCPToolClient:
     """Build the scoped tool client for either local or remote knowledge."""
     if isinstance(store, RemoteMCPKnowledgeStore):
@@ -132,12 +159,14 @@ def make_tool_client(
             brand_code=brand_code,
             allowed_tools=allowed_tools,
             store=store,
+            dedup_cache=dedup_cache,
         )
     return ScopedMCPToolClient(
         tenant_id=tenant_id,
         brand_code=brand_code,
         allowed_tools=allowed_tools,
         store=store,
+        dedup_cache=dedup_cache,
     )
 
 

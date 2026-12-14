@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -13,7 +14,13 @@ from writer_agent.mcp_kb.retrieval_guard import (
     KnowledgeChunk,
     extract_exact_ids,
     guarded_search,
+    tokenize,
 )
+
+_HEADING_RE = re.compile(r"^(#{1,4})\s+(.+?)\s*$")
+_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
+_PK_CUE_RE = re.compile(r"(?:竞品|对比评测|竞品分析|友商|\bPK\b|\bvs\.?\b|横评)", re.IGNORECASE)
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？.!?;；])\s+|\n+")
 
 
 @dataclass(frozen=True)
@@ -25,56 +32,181 @@ class BrandKnowledgeBase:
     chunks: tuple[KnowledgeChunk, ...]
 
 
+def _is_table_row(line: str) -> bool:
+    s = line.strip()
+    return s.startswith("|") and s.count("|") >= 2
+
+
+def _extract_chunk_keywords(heading_path: str, body: str, exact_ids: list[str], limit: int = 12) -> tuple[str, ...]:
+    picked: list[str] = []
+    seen: set[str] = set()
+    for term in [*exact_ids, *tokenize(heading_path)]:
+        t = term.strip()
+        if len(t) >= 2 and t.lower() not in seen:
+            seen.add(t.lower())
+            picked.append(t)
+        if len(picked) >= limit:
+            return tuple(picked[:limit])
+    for tok, _ in Counter(tok for tok in tokenize(body) if len(tok) >= 2).most_common(limit * 2):
+        if tok.lower() not in seen:
+            seen.add(tok.lower())
+            picked.append(tok)
+        if len(picked) >= limit:
+            break
+    return tuple(picked[:limit])
+
+
+def _split_prose_sentences(text: str, max_chars: int) -> list[str]:
+    cleaned = text.strip()
+    if not cleaned or len(cleaned) <= max_chars:
+        return [cleaned] if cleaned else []
+    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(cleaned) if s.strip()]
+    parts: list[str] = []
+    buf: list[str] = []
+    buf_len = 0
+    for sent in sentences:
+        sep = 1 if buf else 0
+        if buf and buf_len + sep + len(sent) > max_chars:
+            parts.append("\n".join(buf))
+            buf = [sent]
+            buf_len = len(sent)
+        else:
+            buf.append(sent)
+            buf_len += sep + len(sent)
+    if buf:
+        parts.append("\n".join(buf))
+    return parts
+
+
 def _split_markdown_sections(
     *,
     brand_code: str,
     source_type: str,
     doc_slug: str,
     raw_text: str,
+    max_chars: int = 900,
+    max_table_rows: int = 8,
 ) -> list[KnowledgeChunk]:
-    """Chunk markdown by headings while keeping tables and IDs intact."""
-    lines = raw_text.splitlines()
-    doc_title = doc_slug
+    """Structure-aware Markdown chunking: heading breadcrumbs, 8-row repeated table headers, PK isolation."""
+    lines = (raw_text or "").splitlines()
+    heading_stack: list[tuple[int, str]] = []
     sections: list[tuple[str, list[str]]] = []
-    current_title = doc_slug
+    current_path = doc_slug
     buf: list[str] = []
 
     for line in lines:
-        if line.startswith("# "):
-            doc_title = line[2:].strip()
-            if buf:
-                sections.append((current_title, buf))
+        m = _HEADING_RE.match(line)
+        if m:
+            if any(ln.strip() for ln in buf):
+                sections.append((current_path, buf))
                 buf = []
-            current_title = doc_title
-            buf.append(line)
-        elif line.startswith("## "):
-            if buf:
-                sections.append((current_title, buf))
-                buf = []
-            current_title = f"{doc_title} / {line[3:].strip()}"
-            buf.append(line)
+            level = len(m.group(1))
+            heading_text = m.group(2).strip()
+            while heading_stack and heading_stack[-1][0] >= level:
+                heading_stack.pop()
+            heading_stack.append((level, heading_text))
+            current_path = " > ".join(item[1] for item in heading_stack)
         else:
             buf.append(line)
-    if buf:
-        sections.append((current_title, buf))
+    if any(ln.strip() for ln in buf):
+        sections.append((current_path, buf))
 
     chunks: list[KnowledgeChunk] = []
-    for idx, (sec_title, sec_lines) in enumerate(sections, start=1):
-        content = "\n".join(sec_lines).strip()
-        if not content:
-            continue
-        chunk_id = f"{brand_code}:{source_type}:{doc_slug}#s{idx}"
-        chunks.append(
-            KnowledgeChunk(
-                chunk_id=chunk_id,
-                brand_code=brand_code,
-                source_type=source_type,
-                doc_slug=doc_slug,
-                title=sec_title,
-                content=content,
-                exact_ids=tuple(extract_exact_ids(content)),
-            )
-        )
+    idx = 0
+
+    for heading_path, sec_lines in sections:
+        sec_is_pk = bool(_PK_CUE_RE.search(heading_path))
+        blocks: list[tuple[str, list[str]]] = []
+        prose_buf: list[str] = []
+        i = 0
+        while i < len(sec_lines):
+            if (
+                i + 1 < len(sec_lines)
+                and _is_table_row(sec_lines[i])
+                and _TABLE_SEP_RE.match(sec_lines[i + 1])
+            ):
+                if prose_buf:
+                    blocks.append(("prose", prose_buf))
+                    prose_buf = []
+                tbl = [sec_lines[i], sec_lines[i + 1]]
+                i += 2
+                while i < len(sec_lines) and _is_table_row(sec_lines[i]):
+                    tbl.append(sec_lines[i])
+                    i += 1
+                blocks.append(("table", tbl))
+            else:
+                prose_buf.append(sec_lines[i])
+                i += 1
+        if prose_buf:
+            blocks.append(("prose", prose_buf))
+
+        for kind, blk in blocks:
+            if kind == "table":
+                header, sep = blk[0].strip(), blk[1].strip()
+                rows = [r.strip() for r in blk[2:] if r.strip()]
+                if not rows:
+                    continue
+                bs = max(1, int(max_table_rows))
+                total = (len(rows) + bs - 1) // bs
+                for bi in range(total):
+                    batch = rows[bi * bs : (bi + 1) * bs]
+                    body = "\n".join([header, sep, *batch])
+                    suffix = f" (表 {bi + 1}/{total})" if total > 1 else ""
+                    content = f"[{heading_path}{suffix}]\n{body}"
+                    is_pk = sec_is_pk or bool(_PK_CUE_RE.search(header))
+                    eids = extract_exact_ids(content)
+                    leaf = heading_path.split(" > ")[-1]
+                    synth_q = tuple(
+                        dict.fromkeys(
+                            [f"{leaf}的具体参数与定价是什么？", *(f"{eid} 的详细规格是什么？" for eid in eids[:2])]
+                        )
+                    )
+                    idx += 1
+                    chunks.append(
+                        KnowledgeChunk(
+                            chunk_id=f"{brand_code}:{source_type}:{doc_slug}#s{idx}",
+                            brand_code=brand_code,
+                            source_type=source_type,
+                            doc_slug=doc_slug,
+                            title=f"{heading_path}{suffix}",
+                            content=content,
+                            exact_ids=tuple(eids),
+                            heading_path=heading_path,
+                            is_competitor_pk=is_pk,
+                            keywords=_extract_chunk_keywords(heading_path, body, eids),
+                            synthetic_questions=synth_q,
+                        )
+                    )
+            else:
+                prose_text = "\n".join(blk).strip()
+                for pi, part in enumerate(_split_prose_sentences(prose_text, max_chars=max_chars), start=1):
+                    total_parts = len(_split_prose_sentences(prose_text, max_chars=max_chars))
+                    suffix = f" ({pi}/{total_parts})" if total_parts > 1 else ""
+                    content = f"[{heading_path}{suffix}]\n{part}"
+                    is_pk = sec_is_pk or bool(_PK_CUE_RE.search(part[:120]))
+                    eids = extract_exact_ids(content)
+                    leaf = heading_path.split(" > ")[-1]
+                    synth_q = tuple(
+                        dict.fromkeys(
+                            [f"关于{leaf}的官方说明与边界是什么？", *(f"{eid} 的适用说明是什么？" for eid in eids[:2])]
+                        )
+                    )
+                    idx += 1
+                    chunks.append(
+                        KnowledgeChunk(
+                            chunk_id=f"{brand_code}:{source_type}:{doc_slug}#s{idx}",
+                            brand_code=brand_code,
+                            source_type=source_type,
+                            doc_slug=doc_slug,
+                            title=f"{heading_path}{suffix}",
+                            content=content,
+                            exact_ids=tuple(eids),
+                            heading_path=heading_path,
+                            is_competitor_pk=is_pk,
+                            keywords=_extract_chunk_keywords(heading_path, part, eids),
+                            synthetic_questions=synth_q,
+                        )
+                    )
     return chunks
 
 

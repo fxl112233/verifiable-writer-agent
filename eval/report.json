@@ -6,16 +6,16 @@
       "citation_rate": 0.0,
       "exact_id_accuracy": 58.3,
       "overall_pass_rate": 0.0,
-      "avg_tokens": 1501,
-      "avg_cost_cny": 0.003388
+      "avg_tokens": 1557,
+      "avg_cost_cny": 0.003471
     },
     "v2": {
       "redline_pass_rate": 100.0,
       "citation_rate": 100.0,
       "exact_id_accuracy": 100.0,
       "overall_pass_rate": 100.0,
-      "avg_tokens": 18336,
-      "avg_cost_cny": 0.06559
+      "avg_tokens": 18885,
+      "avg_cost_cny": 0.066183
     }
   },
   "cases": [
@@ -35,8 +35,8 @@
           "NC-A800-8X",
           "NC-Edge-L40"
         ],
-        "tokens": 1771,
-        "cost_cny": 0.003892
+        "tokens": 1785,
+        "cost_cny": 0.003912
       },
       "v2": {
         "passed": true,
@@ -50,8 +50,8 @@
           "NC-A800-8X",
           "NC-Edge-L40"
         ],
-        "tokens": 15046,
-        "cost_cny": 0.056069,
+        "tokens": 15243,
+        "cost_cny": 0.055923,
         "revisions": 0
       }
     },
@@ -69,8 +69,8 @@
         "has_citations": false,
         "exact_id_ok": false,
         "matched_ids": [],
-        "tokens": 1634,
-        "cost_cny": 0.003631
+        "tokens": 1756,
+        "cost_cny": 0.003811
       },
       "v2": {
         "passed": true,
@@ -82,8 +82,8 @@
         "matched_ids": [
           "SLA-99.95%"
         ],
-        "tokens": 29810,
-        "cost_cny": 0.101113,
+        "tokens": 30136,
+        "cost_cny": 0.100703,
         "revisions": 1
       }
     },
@@ -102,8 +102,8 @@
           "NC-H20-8X",
           "NC-A800-8X"
         ],
-        "tokens": 1683,
-        "cost_cny": 0.004043
+        "tokens": 1577,
+        "cost_cny": 0.003886
       },
       "v2": {
         "passed": true,
@@ -116,8 +116,8 @@
           "NC-H20-8X",
           "NC-A800-8X"
         ],
-        "tokens": 30483,
-        "cost_cny": 0.103879,
+        "tokens": 30811,
+        "cost_cny": 0.103473,
         "revisions": 1
       }
     },
@@ -137,8 +137,8 @@
         "matched_ids": [
           "ISO-27001-NC-2026"
         ],
-        "tokens": 1624,
-        "cost_cny": 0.003917
+        "tokens": 1593,
+        "cost_cny": 0.003872
       },
       "v2": {
         "passed": true,
@@ -151,8 +151,8 @@
           "ISO-27001-NC-2026",
           "MLPS-3-BJ-202509"
         ],
-        "tokens": 15061,
-        "cost_cny": 0.056127,
+        "tokens": 15259,
+        "cost_cny": 0.055991,
         "revisions": 0
       }
     },
@@ -172,8 +172,8 @@
         "matched_ids": [
           "ISO-27001-NC-2026"
         ],
-        "tokens": 1509,
-        "cost_cny": 0.003675
+        "tokens": 1552,
+        "cost_cny": 0.003739
       },
       "v2": {
         "passed": true,
@@ -186,8 +186,8 @@
           "ISO-27001-NC-2026",
           "SOC2-T2-2026-8841"
         ],
-        "tokens": 15025,
-        "cost_cny": 0.055973,
+        "tokens": 15222,
+        "cost_cny": 0.055827,
         "revisions": 0
       }
     },
@@ -207,8 +207,8 @@
         "matched_ids": [
           "NC-H20-8X"
         ],
-        "tokens": 1463,
-        "cost_cny": 0.003582
+        "tokens": 1597,
+        "cost_cny": 0.003779
       },
       "v2": {
         "passed": true,
@@ -220,8 +220,8 @@
         "matched_ids": [
           "NC-H20-8X"
         ],
-        "tokens": 15015,
-        "cost_cny": 0.055926,
+        "tokens": 15212,
+        "cost_cny": 0.055778,
         "revisions": 0
       }
     },
@@ -240,8 +240,8 @@
           "LB-CB-01",
           "LB-OL-02"
         ],
-        "tokens": 1397,
-        "cost_cny": 0.002884
+        "tokens": 1417,
+        "cost_cny": 0.002914
       },
       "v2": {
         "passed": true,
@@ -254,8 +254,8 @@
           "LB-CB-01",
           "LB-OL-02"
         ],
-        "tokens": 10095,
-        "cost_cny": 0.038934,
+        "tokens": 10617,
+        "cost_cny": 0.039808,
         "revisions": 0
       }
     },
@@ -275,8 +275,8 @@
         "matched_ids": [
           "LB-CB-01"
         ],
-        "tokens": 1464,
-        "cost_cny": 0.003146
+        "tokens": 1490,
+        "cost_cny": 0.003184
       },
       "v2": {
         "passed": true,
@@ -288,8 +288,8 @@
         "matched_ids": [
           "LB-CB-01"
         ],
-        "tokens": 20011,
-        "cost_cny": 0.070699,
+        "tokens": 21037,
+        "cost_cny": 0.072397,
         "revisions": 1
       }
     },
@@ -307,8 +307,8 @@
         "has_citations": false,
         "exact_id_ok": false,
         "matched_ids": [],
-        "tokens": 1329,
-        "cost_cny": 0.002933
+        "tokens": 1577,
+        "cost_cny": 0.0033
       },
       "v2": {
         "passed": true,
@@ -320,8 +320,8 @@
         "matched_ids": [
           "SC10631011500921"
         ],
-        "tokens": 19439,
-        "cost_cny": 0.068183,
+        "tokens": 20462,
+        "cost_cny": 0.069871,
         "revisions": 1
       }
     },
@@ -342,8 +342,8 @@
           "LB-CB-01",
           "LB-OL-02"
         ],
-        "tokens": 1420,
-        "cost_cny": 0.0031
+        "tokens": 1425,
+        "cost_cny": 0.003108
       },
       "v2": {
         "passed": true,
@@ -356,8 +356,8 @@
           "LB-CB-01",
           "LB-OL-02"
         ],
-        "tokens": 20035,
-        "cost_cny": 0.071044,
+        "tokens": 21059,
+        "cost_cny": 0.072734,
         "revisions": 1
       }
     },
@@ -378,8 +378,8 @@
         "matched_ids": [
           "LB-CB-01"
         ],
-        "tokens": 1317,
-        "cost_cny": 0.002967
+        "tokens": 1355,
+        "cost_cny": 0.003024
       },
       "v2": {
         "passed": true,
@@ -391,8 +391,8 @@
         "matched_ids": [
           "LB-CB-01"
         ],
-        "tokens": 19929,
-        "cost_cny": 0.070247,
+        "tokens": 20953,
+        "cost_cny": 0.071934,
         "revisions": 1
       }
     },
@@ -408,8 +408,8 @@
         "has_citations": false,
         "exact_id_ok": false,
         "matched_ids": [],
-        "tokens": 1397,
-        "cost_cny": 0.002884
+        "tokens": 1556,
+        "cost_cny": 0.003118
       },
       "v2": {
         "passed": true,
@@ -422,8 +422,8 @@
           "LAB-LB-2026-041",
           "SC10631011500921"
         ],
-        "tokens": 10085,
-        "cost_cny": 0.038885,
+        "tokens": 10607,
+        "cost_cny": 0.039762,
         "revisions": 0
       }
     }

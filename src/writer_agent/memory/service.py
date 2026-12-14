@@ -399,10 +399,14 @@ class SemanticMemoryService:
             archival_used += len(line) + 1
 
         sections: list[str] = []
+        core_block = ""
+        archival_block = ""
         if core_lines:
-            sections.append("## 核心记忆（Core Memory - 始终生效）\n" + "\n".join(core_lines))
+            core_block = "## 核心记忆（Core Memory - 始终生效）\n" + "\n".join(core_lines)
+            sections.append(core_block)
         if archival_lines:
-            sections.append("## 场景偏好记忆（Archival Recall - 按当前任务相关性召回）\n" + "\n".join(archival_lines))
+            archival_block = "## 场景偏好记忆（Archival Recall - 按当前任务相关性召回）\n" + "\n".join(archival_lines)
+            sections.append(archival_block)
 
         recalled_at = utc_now()
         if picked:
@@ -422,6 +426,8 @@ class SemanticMemoryService:
             "core_count": len(core_lines),
             "archival_count": len(archival_lines),
             "picked_ids": [item["id"] for item in picked],
+            "core_block": core_block,
+            "archival_block": archival_block,
         }
         if return_trace:
             return block, picked, trace
