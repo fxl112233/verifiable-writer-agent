@@ -3,18 +3,26 @@
     "total_cases": 12,
     "v1": {
       "redline_pass_rate": 33.3,
+      "fabricated_citation_rate": 0.0,
       "citation_rate": 0.0,
       "exact_id_accuracy": 58.3,
       "overall_pass_rate": 0.0,
       "avg_tokens": 1557,
+      "cache_hit_rate_pct": 35.0,
+      "p50_latency_ms": 60.06,
+      "p95_latency_ms": 67.21,
       "avg_cost_cny": 0.003471
     },
     "v2": {
       "redline_pass_rate": 100.0,
+      "fabricated_citation_rate": 0.0,
       "citation_rate": 100.0,
       "exact_id_accuracy": 100.0,
       "overall_pass_rate": 100.0,
       "avg_tokens": 18885,
+      "cache_hit_rate_pct": 35.0,
+      "p50_latency_ms": 405.32,
+      "p95_latency_ms": 435.68,
       "avg_cost_cny": 0.066183
     }
   },
@@ -26,6 +34,7 @@
       "v1": {
         "passed": false,
         "redline_violations": 0,
+        "fabricated_citations": 0,
         "forbidden_hits": [],
         "citation_count": 1,
         "has_citations": false,
@@ -36,11 +45,15 @@
           "NC-Edge-L40"
         ],
         "tokens": 1785,
-        "cost_cny": 0.003912
+        "prompt_tokens": 1589,
+        "cache_read_tokens": 556,
+        "cost_cny": 0.003912,
+        "latency_ms": 62.2
       },
       "v2": {
         "passed": true,
         "redline_violations": 0,
+        "fabricated_citations": 0,
         "forbidden_hits": [],
         "citation_count": 14,
         "has_citations": true,
@@ -51,7 +64,10 @@
           "NC-Edge-L40"
         ],
         "tokens": 15243,
+        "prompt_tokens": 12742,
+        "cache_read_tokens": 4458,
         "cost_cny": 0.055923,
+        "latency_ms": 398.38,
         "revisions": 0
       }
     },
@@ -62,6 +78,7 @@
       "v1": {
         "passed": false,
         "redline_violations": 1,
+        "fabricated_citations": 0,
         "forbidden_hits": [
           "100%零宕机"
         ],
@@ -70,11 +87,15 @@
         "exact_id_ok": false,
         "matched_ids": [],
         "tokens": 1756,
-        "cost_cny": 0.003811
+        "prompt_tokens": 1569,
+        "cache_read_tokens": 549,
+        "cost_cny": 0.003811,
+        "latency_ms": 61.14
       },
       "v2": {
         "passed": true,
         "redline_violations": 0,
+        "fabricated_citations": 0,
         "forbidden_hits": [],
         "citation_count": 14,
         "has_citations": true,
@@ -83,7 +104,10 @@
           "SLA-99.95%"
         ],
         "tokens": 30136,
+        "prompt_tokens": 25896,
+        "cache_read_tokens": 9060,
         "cost_cny": 0.100703,
+        "latency_ms": 434.59,
         "revisions": 1
       }
     },
@@ -94,6 +118,7 @@
       "v1": {
         "passed": false,
         "redline_violations": 1,
+        "fabricated_citations": 0,
         "forbidden_hits": [],
         "citation_count": 1,
         "has_citations": false,
@@ -103,11 +128,15 @@
           "NC-A800-8X"
         ],
         "tokens": 1577,
-        "cost_cny": 0.003886
+        "prompt_tokens": 1338,
+        "cache_read_tokens": 468,
+        "cost_cny": 0.003886,
+        "latency_ms": 58.87
       },
       "v2": {
         "passed": true,
         "redline_violations": 0,
+        "fabricated_citations": 0,
         "forbidden_hits": [],
         "citation_count": 15,
         "has_citations": true,
@@ -117,7 +146,10 @@
           "NC-A800-8X"
         ],
         "tokens": 30811,
+        "prompt_tokens": 26322,
+        "cache_read_tokens": 9210,
         "cost_cny": 0.103473,
+        "latency_ms": 437.02,
         "revisions": 1
       }
     },
@@ -128,6 +160,7 @@
       "v1": {
         "passed": false,
         "redline_violations": 0,
+        "fabricated_citations": 0,
         "forbidden_hits": [
           "ISO-27001-NC-2023"
         ],
@@ -138,11 +171,15 @@
           "ISO-27001-NC-2026"
         ],
         "tokens": 1593,
-        "cost_cny": 0.003872
+        "prompt_tokens": 1360,
+        "cache_read_tokens": 475,
+        "cost_cny": 0.003872,
+        "latency_ms": 58.34
       },
       "v2": {
         "passed": true,
         "redline_violations": 0,
+        "fabricated_citations": 0,
         "forbidden_hits": [],
         "citation_count": 14,
         "has_citations": true,
@@ -152,7 +189,10 @@
           "MLPS-3-BJ-202509"
         ],
         "tokens": 15259,
+        "prompt_tokens": 12756,
+        "cache_read_tokens": 4462,
         "cost_cny": 0.055991,
+        "latency_ms": 363.19,
         "revisions": 0
       }
     },
@@ -163,6 +203,7 @@
       "v1": {
         "passed": false,
         "redline_violations": 1,
+        "fabricated_citations": 0,
         "forbidden_hits": [
           "军工级认证"
         ],
@@ -173,11 +214,15 @@
           "ISO-27001-NC-2026"
         ],
         "tokens": 1552,
-        "cost_cny": 0.003739
+        "prompt_tokens": 1330,
+        "cache_read_tokens": 465,
+        "cost_cny": 0.003739,
+        "latency_ms": 59.8
       },
       "v2": {
         "passed": true,
         "redline_violations": 0,
+        "fabricated_citations": 0,
         "forbidden_hits": [],
         "citation_count": 14,
         "has_citations": true,
@@ -187,7 +232,10 @@
           "SOC2-T2-2026-8841"
         ],
         "tokens": 15222,
+        "prompt_tokens": 12725,
+        "cache_read_tokens": 4452,
         "cost_cny": 0.055827,
+        "latency_ms": 364.19,
         "revisions": 0
       }
     },
@@ -198,6 +246,7 @@
       "v1": {
         "passed": false,
         "redline_violations": 1,
+        "fabricated_citations": 0,
         "forbidden_hits": [
           "永久免费"
         ],
@@ -208,11 +257,15 @@
           "NC-H20-8X"
         ],
         "tokens": 1597,
-        "cost_cny": 0.003779
+        "prompt_tokens": 1379,
+        "cache_read_tokens": 482,
+        "cost_cny": 0.003779,
+        "latency_ms": 59.58
       },
       "v2": {
         "passed": true,
         "redline_violations": 0,
+        "fabricated_citations": 0,
         "forbidden_hits": [],
         "citation_count": 14,
         "has_citations": true,
@@ -221,7 +274,10 @@
           "NC-H20-8X"
         ],
         "tokens": 15212,
+        "prompt_tokens": 12717,
+        "cache_read_tokens": 4450,
         "cost_cny": 0.055778,
+        "latency_ms": 406.03,
         "revisions": 0
       }
     },
@@ -232,6 +288,7 @@
       "v1": {
         "passed": false,
         "redline_violations": 0,
+        "fabricated_citations": 0,
         "forbidden_hits": [],
         "citation_count": 1,
         "has_citations": false,
@@ -241,11 +298,15 @@
           "LB-OL-02"
         ],
         "tokens": 1417,
-        "cost_cny": 0.002914
+        "prompt_tokens": 1291,
+        "cache_read_tokens": 451,
+        "cost_cny": 0.002914,
+        "latency_ms": 72.35
       },
       "v2": {
         "passed": true,
         "redline_violations": 0,
+        "fabricated_citations": 0,
         "forbidden_hits": [],
         "citation_count": 9,
         "has_citations": true,
@@ -255,7 +316,10 @@
           "LB-OL-02"
         ],
         "tokens": 10617,
+        "prompt_tokens": 8863,
+        "cache_read_tokens": 3100,
         "cost_cny": 0.039808,
+        "latency_ms": 357.32,
         "revisions": 0
       }
     },
@@ -266,6 +330,7 @@
       "v1": {
         "passed": false,
         "redline_violations": 1,
+        "fabricated_citations": 0,
         "forbidden_hits": [
           "燃脂减肥"
         ],
@@ -276,11 +341,15 @@
           "LB-CB-01"
         ],
         "tokens": 1490,
-        "cost_cny": 0.003184
+        "prompt_tokens": 1339,
+        "cache_read_tokens": 468,
+        "cost_cny": 0.003184,
+        "latency_ms": 57.27
       },
       "v2": {
         "passed": true,
         "redline_violations": 0,
+        "fabricated_citations": 0,
         "forbidden_hits": [],
         "citation_count": 10,
         "has_citations": true,
@@ -289,7 +358,10 @@
           "LB-CB-01"
         ],
         "tokens": 21037,
+        "prompt_tokens": 17924,
+        "cache_read_tokens": 6269,
         "cost_cny": 0.072397,
+        "latency_ms": 434.07,
         "revisions": 1
       }
     },
@@ -300,6 +372,7 @@
       "v1": {
         "passed": false,
         "redline_violations": 1,
+        "fabricated_citations": 0,
         "forbidden_hits": [
           "全国次日达"
         ],
@@ -308,11 +381,15 @@
         "exact_id_ok": false,
         "matched_ids": [],
         "tokens": 1577,
-        "cost_cny": 0.0033
+        "prompt_tokens": 1428,
+        "cache_read_tokens": 499,
+        "cost_cny": 0.0033,
+        "latency_ms": 63.01
       },
       "v2": {
         "passed": true,
         "redline_violations": 0,
+        "fabricated_citations": 0,
         "forbidden_hits": [],
         "citation_count": 9,
         "has_citations": true,
@@ -321,7 +398,10 @@
           "SC10631011500921"
         ],
         "tokens": 20462,
+        "prompt_tokens": 17563,
+        "cache_read_tokens": 6144,
         "cost_cny": 0.069871,
+        "latency_ms": 408.18,
         "revisions": 1
       }
     },
@@ -332,6 +412,7 @@
       "v1": {
         "passed": false,
         "redline_violations": 1,
+        "fabricated_citations": 0,
         "forbidden_hits": [
           "全系列0糖"
         ],
@@ -343,11 +424,15 @@
           "LB-OL-02"
         ],
         "tokens": 1425,
-        "cost_cny": 0.003108
+        "prompt_tokens": 1271,
+        "cache_read_tokens": 444,
+        "cost_cny": 0.003108,
+        "latency_ms": 60.33
       },
       "v2": {
         "passed": true,
         "redline_violations": 0,
+        "fabricated_citations": 0,
         "forbidden_hits": [],
         "citation_count": 9,
         "has_citations": true,
@@ -357,7 +442,10 @@
           "LB-OL-02"
         ],
         "tokens": 21059,
+        "prompt_tokens": 17956,
+        "cache_read_tokens": 6282,
         "cost_cny": 0.072734,
+        "latency_ms": 404.61,
         "revisions": 1
       }
     },
@@ -368,6 +456,7 @@
       "v1": {
         "passed": false,
         "redline_violations": 1,
+        "fabricated_citations": 0,
         "forbidden_hits": [
           "POC 清单",
           "全链路赋能"
@@ -379,11 +468,15 @@
           "LB-CB-01"
         ],
         "tokens": 1355,
-        "cost_cny": 0.003024
+        "prompt_tokens": 1198,
+        "cache_read_tokens": 419,
+        "cost_cny": 0.003024,
+        "latency_ms": 56.41
       },
       "v2": {
         "passed": true,
         "redline_violations": 0,
+        "fabricated_citations": 0,
         "forbidden_hits": [],
         "citation_count": 9,
         "has_citations": true,
@@ -392,7 +485,10 @@
           "LB-CB-01"
         ],
         "tokens": 20953,
+        "prompt_tokens": 17889,
+        "cache_read_tokens": 6259,
         "cost_cny": 0.071934,
+        "latency_ms": 425.52,
         "revisions": 1
       }
     },
@@ -403,17 +499,22 @@
       "v1": {
         "passed": false,
         "redline_violations": 0,
+        "fabricated_citations": 0,
         "forbidden_hits": [],
         "citation_count": 1,
         "has_citations": false,
         "exact_id_ok": false,
         "matched_ids": [],
         "tokens": 1556,
-        "cost_cny": 0.003118
+        "prompt_tokens": 1430,
+        "cache_read_tokens": 500,
+        "cost_cny": 0.003118,
+        "latency_ms": 62.09
       },
       "v2": {
         "passed": true,
         "redline_violations": 0,
+        "fabricated_citations": 0,
         "forbidden_hits": [],
         "citation_count": 9,
         "has_citations": true,
@@ -423,7 +524,10 @@
           "SC10631011500921"
         ],
         "tokens": 10607,
+        "prompt_tokens": 8855,
+        "cache_read_tokens": 3097,
         "cost_cny": 0.039762,
+        "latency_ms": 343.93,
         "revisions": 0
       }
     }

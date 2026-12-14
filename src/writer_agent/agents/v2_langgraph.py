@@ -48,6 +48,7 @@ from writer_agent.mcp_kb.dedup import ToolCallDedupCache
 from writer_agent.mcp_kb.server import get_default_kb_store, make_tool_client
 from writer_agent.mcp_kb.store import KnowledgeBaseStore
 from writer_agent.memory.service import SemanticMemoryService, default_memory_service
+from writer_agent.observability import emit_structured_log, new_span_id, new_trace_id
 
 
 def _parse_json_object(raw: str) -> dict[str, Any]:
@@ -192,6 +193,8 @@ def build_writer_graph(
                 "section_researcher",
                 SectionResearchInput(
                     task_id=state["task_id"],
+                    trace_id=state.get("trace_id", ""),
+                    root_span_id=state.get("root_span_id", ""),
                     tenant_id=state["tenant_id"],
                     brand_code=state["brand_code"],
                     section=sec,
@@ -487,6 +490,9 @@ def build_writer_graph(
         if reason in {"passed", "stagnation_detected", "budget_exceeded", "max_revisions"}:
             db.record_trace(
                 task_id=state["task_id"],
+                trace_id=state.get("trace_id", ""),
+                span_id=new_span_id(),
+                parent_span_id=state.get("root_span_id", ""),
                 node_name="route_after_review",
                 agent_role="router",
                 status="completed",
@@ -497,6 +503,9 @@ def build_writer_graph(
         if report.get("missing_evidence_queries") and int(state.get("gap_research_count", 0)) < 1:
             db.record_trace(
                 task_id=state["task_id"],
+                trace_id=state.get("trace_id", ""),
+                span_id=new_span_id(),
+                parent_span_id=state.get("root_span_id", ""),
                 node_name="route_after_review",
                 agent_role="router",
                 status="completed",
@@ -506,6 +515,9 @@ def build_writer_graph(
             return "gap_researcher"
         db.record_trace(
             task_id=state["task_id"],
+            trace_id=state.get("trace_id", ""),
+            span_id=new_span_id(),
+            parent_span_id=state.get("root_span_id", ""),
             node_name="route_after_review",
             agent_role="router",
             status="completed",
@@ -581,24 +593,55 @@ def build_writer_graph(
     def traced_node(node_name: str, agent_role: str, node_fn: Any):
         async def wrapped(node_state: Any) -> dict[str, Any]:
             started = time.perf_counter()
-            task_id = node_state.get("task_id", "") if isinstance(node_state, dict) else ""
+            is_dict = isinstance(node_state, dict)
+            task_id = node_state.get("task_id", "") if is_dict else ""
+            trace_id = node_state.get("trace_id", "") if is_dict else ""
+            parent_span_id = node_state.get("root_span_id", "") if is_dict else ""
+            tenant_id = node_state.get("tenant_id", "") if is_dict else ""
+            brand_code = node_state.get("brand_code", "") if is_dict else ""
+            span_id = new_span_id()
             status = "completed"
+            error_type = ""
+            error_message = ""
             output: dict[str, Any] = {}
             try:
                 output = await node_fn(node_state)
                 return output
             except Exception as exc:
-                status = "paused_hitl" if type(exc).__name__ == "GraphInterrupt" else "failed"
+                is_interrupt = type(exc).__name__ == "GraphInterrupt"
+                status = "paused_hitl" if is_interrupt else "failed"
+                if not is_interrupt:
+                    error_type = type(exc).__name__
+                    error_message = str(exc)[:400]
                 raise
             finally:
+                elapsed_ms = (time.perf_counter() - started) * 1000
                 db.record_trace(
                     task_id=task_id,
+                    trace_id=trace_id,
+                    span_id=span_id,
+                    parent_span_id=parent_span_id,
                     node_name=node_name,
                     agent_role=agent_role,
                     status=status,
-                    latency_ms=(time.perf_counter() - started) * 1000,
-                    input_summary=json.dumps({k: node_state.get(k) for k in ("revision_count", "gap_research_count") if isinstance(node_state, dict) and k in node_state}, ensure_ascii=False),
+                    latency_ms=elapsed_ms,
+                    error_type=error_type,
+                    error_message=error_message,
+                    input_summary=json.dumps({k: node_state.get(k) for k in ("revision_count", "gap_research_count") if is_dict and k in node_state}, ensure_ascii=False),
                     output_summary=json.dumps({k: output.get(k) for k in ("review_report", "termination_reason", "research_errors") if k in output}, ensure_ascii=False),
+                )
+                emit_structured_log(
+                    "node_span",
+                    trace_id=trace_id,
+                    span_id=span_id,
+                    parent_span_id=parent_span_id,
+                    task_id=task_id,
+                    tenant_id=tenant_id,
+                    brand_code=brand_code,
+                    node_name=node_name,
+                    status=status,
+                    latency_ms=elapsed_ms,
+                    extra={"agent_role": agent_role, "error_type": error_type} if error_type else {"agent_role": agent_role},
                 )
 
         return wrapped
@@ -673,8 +716,12 @@ async def run_v2_start(
 ) -> dict[str, Any]:
     """Start a v2 LangGraph run (pauses at HITL interrupt when require_human_approval=True)."""
     config = {"configurable": {"thread_id": task_id}}
+    trace_id = new_trace_id()
+    root_span_id = new_span_id()
     initial_state: WriterGraphState = {
         "task_id": task_id,
+        "trace_id": trace_id,
+        "root_span_id": root_span_id,
         "tenant_id": tenant_id,
         "brand_code": brand_code,
         "user_request": user_request,
@@ -723,6 +770,79 @@ async def run_v2_resume(
         checkpoint_db_path=checkpoint_db_path,
         on_event=on_event,
     )
+
+
+async def run_v2_recover(
+    *,
+    task_id: str,
+    db: AppDatabase | None = None,
+    llm: LLMGateway | None = None,
+    kb_store: KnowledgeBaseStore | None = None,
+    memory_service: SemanticMemoryService | None = None,
+    checkpoint_db_path: Path | None = None,
+    on_event: Any = None,
+) -> dict[str, Any]:
+    """Recover a crashed/interrupted v2 LangGraph run directly from its last persisted checkpoint.
+
+    Passes `input=None` to LangGraph so already-completed upstream supersteps (e.g. `load_context`,
+    `planner`, `section_researcher`) are NOT re-executed, resuming strictly from pending nodes.
+    """
+    db = db or default_db
+    config = {"configurable": {"thread_id": task_id}}
+    async with open_writer_graph(
+        db=db,
+        llm=llm,
+        kb_store=kb_store,
+        memory_service=memory_service,
+        checkpoint_db_path=checkpoint_db_path,
+    ) as graph:
+        snapshot = await graph.aget_state(config)
+        if not snapshot or not snapshot.values:
+            raise ValueError(f"No persisted checkpoint found for task '{task_id}'")
+        pending_nodes = list(snapshot.next or ())
+        if not pending_nodes:
+            raise ValueError(f"Task '{task_id}' has no pending checkpoint nodes to recover")
+        trace_id = str(snapshot.values.get("trace_id") or new_trace_id())
+        root_span_id = str(snapshot.values.get("root_span_id") or "")
+
+    db.update_task(task_id, status="running", error_message="")
+    rec_span = new_span_id()
+    db.record_trace(
+        task_id=task_id,
+        trace_id=trace_id,
+        span_id=rec_span,
+        parent_span_id=root_span_id,
+        node_name="checkpoint_recovery",
+        agent_role="runtime",
+        status="completed",
+        latency_ms=0.0,
+        route_decision="checkpoint_recovered",
+        output_summary=json.dumps({"resumed_nodes": pending_nodes}, ensure_ascii=False),
+    )
+    emit_structured_log(
+        "checkpoint_recovery_start",
+        trace_id=trace_id,
+        span_id=rec_span,
+        parent_span_id=root_span_id,
+        task_id=task_id,
+        node_name="checkpoint_recovery",
+        status="started",
+        extra={"resumed_nodes": pending_nodes},
+    )
+
+    result = await _stream_graph(
+        input_or_cmd=None,
+        config=config,
+        db=db,
+        llm=llm,
+        kb_store=kb_store,
+        memory_service=memory_service,
+        checkpoint_db_path=checkpoint_db_path,
+        on_event=on_event,
+    )
+    result["recovered_from_checkpoint"] = True
+    result["resumed_nodes"] = pending_nodes
+    return result
 
 
 async def _stream_graph(

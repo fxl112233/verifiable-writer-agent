@@ -8,18 +8,19 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from writer_agent.agents.v1_react import run_v1_baseline
-from writer_agent.agents.v2_langgraph import run_v2_resume, run_v2_start
+from writer_agent.agents.v2_langgraph import run_v2_recover, run_v2_resume, run_v2_start
 from writer_agent.config import PROJECT_ROOT, settings
 from writer_agent.db import AppDatabase, default_db
 from writer_agent.llm import LLMGateway, default_llm
 from writer_agent.mcp_kb.server import get_default_kb_store
 from writer_agent.mcp_kb.store import KnowledgeBaseStore
 from writer_agent.memory.service import SemanticMemoryService, default_memory_service
+from writer_agent.observability import build_trace_tree, render_prometheus_metrics
 
 FRONTEND_DIR = PROJECT_ROOT / "frontend"
 EVAL_REPORT_JSON = PROJECT_ROOT / "eval" / "report.json"
@@ -141,6 +142,63 @@ def create_app(
             "messages": messages,
             "traces": app_db.list_traces(task_id),
         }
+
+    @app.get("/api/tasks/{task_id}/trace")
+    async def get_task_trace(task_id: str, tenant_id: str = Query(default="demo_tenant")):
+        task = app_db.get_task(task_id)
+        if task is None or task["tenant_id"] != tenant_id:
+            raise HTTPException(status_code=404, detail="Task not found")
+        traces = app_db.list_traces(task_id)
+        return {
+            "task_id": task_id,
+            "status": task["status"],
+            "trace_tree": build_trace_tree(traces),
+            "usage": app_db.get_task_usage(task_id),
+        }
+
+    @app.post("/api/tasks/{task_id}/recover")
+    async def recover_failed_task(task_id: str, tenant_id: str = Query(default="demo_tenant")):
+        task = app_db.get_task(task_id)
+        if task is None or task["tenant_id"] != tenant_id:
+            raise HTTPException(status_code=404, detail="Task not found")
+        if task["status"] == "completed":
+            raise HTTPException(status_code=409, detail="Task is already completed")
+        try:
+            res = await run_v2_recover(
+                task_id=task_id,
+                db=app_db,
+                llm=app_llm,
+                kb_store=app_kb,
+                memory_service=app_mem,
+                checkpoint_db_path=app_cp,
+            )
+            return {
+                "task_id": task_id,
+                "status": res["status"],
+                "recovered_from_checkpoint": True,
+                "resumed_nodes": res.get("resumed_nodes", []),
+                "saved_draft": res.get("saved_draft"),
+                "review_report": res.get("review_report"),
+                "usage_summary": res.get("usage_summary"),
+                "traces": res.get("traces", app_db.list_traces(task_id)),
+            }
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            app_db.update_task(task_id, status="failed", error_message=str(exc))
+            raise HTTPException(status_code=500, detail=f"Checkpoint recovery failed: {exc}") from exc
+
+    @app.get("/api/observability/summary")
+    async def observability_summary(tenant_id: str | None = Query(default=None)):
+        return app_db.get_observability_summary(tenant_id=tenant_id)
+
+    @app.get("/metrics")
+    async def prometheus_metrics():
+        summary = app_db.get_observability_summary()
+        return PlainTextResponse(
+            content=render_prometheus_metrics(summary),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
 
     @app.delete("/api/tasks/{task_id}")
     async def delete_task(task_id: str, tenant_id: str = Query(default="demo_tenant")):

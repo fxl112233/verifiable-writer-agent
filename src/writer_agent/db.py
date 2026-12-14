@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from writer_agent.config import settings
+from writer_agent.observability import compute_observability_summary
 from writer_agent.pricing import (
     DEFAULT_PRICE_TABLE,
     ModelPriceSnapshot,
@@ -95,11 +96,16 @@ CREATE TABLE IF NOT EXISTS memories (
 CREATE TABLE IF NOT EXISTS agent_traces (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    trace_id TEXT NOT NULL DEFAULT '',
+    span_id TEXT NOT NULL DEFAULT '',
+    parent_span_id TEXT NOT NULL DEFAULT '',
     node_name TEXT NOT NULL,
     agent_role TEXT NOT NULL,
     status TEXT NOT NULL,
     latency_ms REAL NOT NULL DEFAULT 0,
     route_decision TEXT,
+    error_type TEXT NOT NULL DEFAULT '',
+    error_message TEXT NOT NULL DEFAULT '',
     input_summary TEXT,
     output_summary TEXT,
     created_at TEXT NOT NULL
@@ -189,6 +195,18 @@ class AppDatabase:
                 if name not in columns:
                     conn.execute(f"ALTER TABLE memories ADD COLUMN {name} {definition}")
             conn.execute("UPDATE memories SET valid_from = created_at WHERE valid_from IS NULL")
+
+            trace_cols = {row[1] for row in conn.execute("PRAGMA table_info(agent_traces)").fetchall()}
+            trace_migrations = {
+                "trace_id": "TEXT NOT NULL DEFAULT ''",
+                "span_id": "TEXT NOT NULL DEFAULT ''",
+                "parent_span_id": "TEXT NOT NULL DEFAULT ''",
+                "error_type": "TEXT NOT NULL DEFAULT ''",
+                "error_message": "TEXT NOT NULL DEFAULT ''",
+            }
+            for col_name, col_def in trace_migrations.items():
+                if col_name not in trace_cols:
+                    conn.execute(f"ALTER TABLE agent_traces ADD COLUMN {col_name} {col_def}")
 
     def _seed_default_pricing(self) -> None:
         with self._lock, self._connect() as conn:
@@ -538,17 +556,36 @@ class AppDatabase:
         route_decision: str = "",
         input_summary: str = "",
         output_summary: str = "",
+        trace_id: str = "",
+        span_id: str = "",
+        parent_span_id: str = "",
+        error_type: str = "",
+        error_message: str = "",
     ) -> dict[str, Any]:
         with self._lock, self._connect() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO agent_traces
-                (task_id, node_name, agent_role, status, latency_ms, route_decision,
-                 input_summary, output_summary, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (task_id, trace_id, span_id, parent_span_id, node_name, agent_role, status,
+                 latency_ms, route_decision, error_type, error_message, input_summary, output_summary, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (task_id, node_name, agent_role, status, float(latency_ms), route_decision,
-                 input_summary, output_summary, utc_now()),
+                (
+                    task_id,
+                    trace_id,
+                    span_id,
+                    parent_span_id,
+                    node_name,
+                    agent_role,
+                    status,
+                    float(latency_ms),
+                    route_decision,
+                    error_type,
+                    error_message,
+                    input_summary,
+                    output_summary,
+                    utc_now(),
+                ),
             )
             row = conn.execute("SELECT * FROM agent_traces WHERE id = ?", (cur.lastrowid,)).fetchone()
             return dict(row)
@@ -559,6 +596,41 @@ class AppDatabase:
                 "SELECT * FROM agent_traces WHERE task_id = ? ORDER BY id ASC", (task_id,)
             ).fetchall()
             return [dict(row) for row in rows]
+
+    def get_observability_summary(self, *, tenant_id: str | None = None) -> dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            if tenant_id:
+                tasks = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM tasks WHERE tenant_id = ? AND is_deleted = 0",
+                        (tenant_id,),
+                    ).fetchall()
+                ]
+                traces = [
+                    dict(r)
+                    for r in conn.execute(
+                        """
+                        SELECT tr.* FROM agent_traces tr
+                        JOIN tasks t ON t.id = tr.task_id
+                        WHERE t.tenant_id = ? AND t.is_deleted = 0
+                        ORDER BY tr.id ASC
+                        """,
+                        (tenant_id,),
+                    ).fetchall()
+                ]
+                usage = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM usage_records WHERE tenant_id = ? ORDER BY id ASC",
+                        (tenant_id,),
+                    ).fetchall()
+                ]
+            else:
+                tasks = [dict(r) for r in conn.execute("SELECT * FROM tasks WHERE is_deleted = 0").fetchall()]
+                traces = [dict(r) for r in conn.execute("SELECT * FROM agent_traces ORDER BY id ASC").fetchall()]
+                usage = [dict(r) for r in conn.execute("SELECT * FROM usage_records ORDER BY id ASC").fetchall()]
+        return compute_observability_summary(tasks=tasks, traces=traces, usage_records=usage)
 
 
 default_db = AppDatabase()

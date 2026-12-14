@@ -61,7 +61,9 @@ flowchart TD
   - **KV Prefix Caching 友好 Prompt 分层**：`build_writer_prompts` 将品牌静态规则、红线与 `Core Memory` 严格锁定在 byte-for-byte 不变的 System Prefix（暴露 `static_prefix_hash` 观测），动态 `Archival Memory`、大纲与证据全放 User 尾部，保住高前缀缓存命中率；
   - **海量工具渐进式披露 & Tool RAG 路由（[`tool_router.py`](src/writer_agent/mcp_kb/tool_router.py)）**：面向 60+ 外部工具场景，先注入轻量静态工具目录索引与 2 个元工具（`search_tools` / `load_tool_schemas`），按意图检索 Top-K 候选并懒加载目标 Schema（同步阻断非只读/越权工具），实测上下文 Schema 体积压降 **65%–80%+**；
   - **Structure-Aware 本地切分（[`store.py`](src/writer_agent/mcp_kb/store.py)）**：支持标题路径面包屑、长表 8 行拆块复写表头、竞品 PK 隔离与句界切分；
-  - **并行容错、结构化自愈重试与全链路 Trace 账本**：单个 `Send()` 分节取证异常隔离到 `research_errors` 不拖垮兄弟分支，合并按 `(section_id, chunk_id)` 确定性排序，全链路落库 `agent_traces`。
+  - **节点崩溃断点恢复（Checkpointer Crash-Recovery）**：除了 HITL `interrupt()` 人工审批暂停外，当任意节点（如 `writer`）因上游超时/504 崩溃后，支持经 `run_v2_recover` / `POST /api/tasks/{task_id}/recover` 直接从 `AsyncSqliteSaver` 最后一个持久化 Superstep 断点恢复执行，**跳过已完成的 `load_context` / `planner` / `section_researcher` 节点不重跑不烧双份 Token**；
+  - **结构化 Trace/Span 日志追踪与可观测体系（[`observability.py`](src/writer_agent/observability.py)）**：为每次运行注入 W3C 兼容 32 位 `trace_id` 与每节点 `span_id` / `parent_span_id`、输出结构化 JSONL 追踪日志并持久化异常类型与耗时；提供瀑布流 Trace 树（`GET /api/tasks/{task_id}/trace`）、全局 SLI 指标（`GET /api/observability/summary`：成功率、崩溃恢复数、最高分回滚数、各节点 P50/P95/P99 延迟、Prefix Cache 命中率与累计 CNY 费用）以及标准 Prometheus 暴露端点（`GET /metrics`）；
+  - **并行容错、结构化自愈重试与 CI 回归门禁**：单个 `Send()` 分节取证异常隔离到 `research_errors` 不拖垮兄弟分支，合并按 `(section_id, chunk_id)` 确定性排序；`python -m eval.run_eval --gate` 支持 CI 自动化质量回归门禁（校验红线零违规率、伪造引用率与 P50/P95 延迟）。
 - **分层双时态长期记忆（融合 Mem0 + Letta/MemGPT + Zep/Graphiti 精华）**：
   - **Letta/MemGPT 分层**：`Core Memory`（约束/画像/固定口径，600 字预算常驻 Prompt）+ `Archival Recall`（结构/语气/习惯，按 `0.55×相关性 + 0.25×重要性 + 0.20×时间衰减` 动态召回，700 字预算）；
   - **Mem0 整合动作**：只读用户消息，输出 `ADD / UPDATE / INVALIDATE / NOOP`，并通过召回反馈循环自动累加 `hits` 与 `last_recalled_at`；
@@ -110,15 +112,15 @@ python -m writer_agent.mcp_kb.server --tenant demo_tenant --brand nebula_cloud
 
 ## 5. 测试与 A/B Eval 评测结果
 
-### 运行全量自动化测试（31/31）
+### 运行全量自动化测试（33/33）
 ```bash
 pytest -v
 ```
-覆盖：Structure-Aware 长表 8 行复表头切分与竞品 PK 隔离、精确编号防误引、跨品牌越权拦截、MCP 2.x 工具注册、可插拔只读 Remote MCP 适配器（指数退避重试 / 401 Fail-Fast / 写工具阻断）、`ToolCallDedupCache` 去重与 `ToolLoopGuardError` 死循环拦截、海量工具渐进式披露与 Tool RAG 懒加载（61 工具上下文降本）、按角色工具 RBAC、反幻觉虚假完成 `[E#]` 引用代码硬核验、Best-Draft 最高分回滚、Prefix Caching 静态前缀一致性、停滞/预算双熔断、双轨 `gap_researcher` 补查、分层双时态记忆、`Decimal` 价格版本快照、LangGraph HITL 断点恢复与 FastAPI SSE 全链路。
+覆盖：Structure-Aware 长表 8 行复表头切分与竞品 PK 隔离、精确编号防误引、跨品牌越权拦截、MCP 2.x 工具注册、可插拔只读 Remote MCP 适配器（指数退避重试 / 401 Fail-Fast / 写工具阻断）、`ToolCallDedupCache` 去重与 `ToolLoopGuardError` 死循环拦截、海量工具渐进式披露与 Tool RAG 懒加载（61 工具上下文降本）、按角色工具 RBAC、反幻觉虚假完成 `[E#]` 引用代码硬核验、Best-Draft 最高分回滚、Prefix Caching 静态前缀一致性、停滞/预算双熔断、**节点崩溃 Checkpointer 断点恢复（验证上游节点不重跑）**、**W3C Trace/Span 瀑布流日志追踪 + `/api/observability/summary` P95/缓存指标 + Prometheus `/metrics`**、**CI Eval 回归门禁**、双轨 `gap_researcher` 补查、分层双时态记忆、`Decimal` 价格版本快照、LangGraph HITL 断点恢复与 FastAPI SSE 全链路。
 
-### 运行 12 项 v1 vs v2 A/B 基准评测
+### 运行 12 项 v1 vs v2 A/B 基准评测与 CI 回归门禁
 ```bash
-python -m eval.run_eval
+python -m eval.run_eval --gate
 ```
 离线确定性基线实测结果（完整分用例明细见 [`eval/report.md`](eval/report.md)；接入真实 `.env` 模型后可直接重跑获取线上实测数据）：
 
@@ -140,6 +142,7 @@ verifiable-writer-agent/
 │   ├── config.py                  # 分角色多模型路由配置
 │   ├── db.py                      # SQLite 持久化（任务/消息/草稿/记忆/价格版本/节点用量）
 │   ├── pricing.py                 # Decimal 价格版本快照与成本聚合
+│   ├── observability.py           # W3C Trace/Span 结构化日志、P50/P95/P99 SLI 聚合与 Prometheus /metrics
 │   ├── llm.py                     # OpenAI 兼容异步网关 + 高保真离线 Mock 引擎
 │   ├── mcp_kb/                    # MCP 服务端 + 结构化切分 + 去重缓存 + Tool RAG 懒加载 + Remote 适配器
 │   ├── memory/                    # 分层双时态长期记忆（Core/Archival + ADD/UPDATE/INVALIDATE）
@@ -147,5 +150,5 @@ verifiable-writer-agent/
 │   └── api/                       # FastAPI SSE、HITL 恢复、记忆 CRUD 与评测接口
 ├── frontend/                      # 零构建现代暗色 Web Studio 演示前端
 ├── eval/                          # 12 项基准与对抗样本评测集及自动报告生成器
-└── tests/                         # 9 组核心单元与端到端集成测试（31 tests）
+└── tests/                         # 10 组核心单元与端到端集成测试（33 tests）
 ```

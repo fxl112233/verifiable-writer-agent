@@ -106,8 +106,10 @@ class ReviewReport(BaseModel):
         return []
 
 
-class SectionResearchInput(TypedDict):
+class SectionResearchInput(TypedDict, total=False):
     task_id: str
+    trace_id: str
+    root_span_id: str
     tenant_id: str
     brand_code: str
     section: dict[str, Any]
@@ -116,6 +118,8 @@ class SectionResearchInput(TypedDict):
 class WriterGraphState(TypedDict, total=False):
     # Immutable request context
     task_id: str
+    trace_id: str
+    root_span_id: str
     tenant_id: str
     brand_code: str
     brand_name: str
